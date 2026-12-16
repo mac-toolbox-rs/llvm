@@ -11,6 +11,7 @@ target_link_libraries(LLDAsLibAllTests
   lldCommon
   lldCOFF
   lldELF
+  lldMacCode
   lldMachO
   lldMinGW
   lldPEF

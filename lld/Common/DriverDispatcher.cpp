@@ -34,6 +34,7 @@ static Flavor getFlavor(StringRef s) {
       .CasesLower({"wasm", "ld-wasm"}, Wasm)
       .CasesLower({"xcoff", "ld-xcoff"}, Xcoff)
       .CasesLower({"pef", "ld-pef"}, Pef)
+      .CasesLower({"maccode", "code"}, MacCode)
       .CaseLower("link", WinLink)
       .CasesLower({"ld64", "ld64.lld", "darwin"}, Darwin)
       .Default(Invalid);
@@ -122,7 +123,7 @@ parseFlavorWithoutMinGW(llvm::SmallVectorImpl<const char *> &argsV) {
   if (f == Invalid) {
     err("lld is a generic driver.\n"
         "Invoke ld.lld (Unix), ld64.lld (macOS), lld-link (Windows), wasm-ld"
-        " (WebAssembly), xcoff-ld (AIX), pef-ld (classic Mac OS) instead");
+        " (WebAssembly), xcoff-ld (AIX), pef-ld, code-ld (classic Mac OS) instead");
     return Invalid;
   }
   return f;
