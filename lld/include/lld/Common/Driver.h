@@ -21,6 +21,7 @@ enum Flavor {
   Darwin,  // -flavor darwin
   Wasm,    // -flavor wasm
   Xcoff,   // -flavor xcoff
+  Pef,     // -flavor pef
 };
 
 using Driver = bool (*)(llvm::ArrayRef<const char *>, llvm::raw_ostream &,
@@ -63,9 +64,8 @@ Result lldMain(llvm::ArrayRef<const char *> args, llvm::raw_ostream &stdoutOS,
   {                                                                            \
     {lld::WinLink, &lld::coff::link}, {lld::Gnu, &lld::elf::link},             \
         {lld::MinGW, &lld::mingw::link}, {lld::Darwin, &lld::macho::link},     \
-        {lld::Wasm, &lld::wasm::link}, {                                       \
-      lld::Xcoff, &lld::xcoff::link                                            \
-    }                                                                          \
+        {lld::Wasm, &lld::wasm::link}, {lld::Xcoff, &lld::xcoff::link},        \
+        {lld::Pef, &lld::pef::link}                                            \
   }
 
 #endif
