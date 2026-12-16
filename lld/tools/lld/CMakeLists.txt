@@ -34,11 +34,12 @@ lld_target_link_libraries(lld
   lldWasm
   lldXCOFF
   lldPEF
+  lldMacCode
   )
 
 if(NOT LLD_SYMLINKS_TO_CREATE)
   set(LLD_SYMLINKS_TO_CREATE
-      lld-link ld.lld ld64.lld wasm-ld xcoff-ld pef-ld)
+      lld-link ld.lld ld64.lld wasm-ld xcoff-ld pef-ld code-ld)
 endif()
 
 foreach(link ${LLD_SYMLINKS_TO_CREATE})
