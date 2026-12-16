@@ -252,8 +252,11 @@ void ObjFile::parse() {
         !(sec.Flags & (XCOFF::STYP_TEXT | XCOFF::STYP_DATA)))
       continue;
     std::vector<InputCsect *> &list = bySection[si + 1];
+    // An empty csect (the TOC anchor) can share its address with the one
+    // after it, which owns the relocations there: put the empty one first.
     llvm::stable_sort(list, [](const InputCsect *a, const InputCsect *b) {
-      return a->oldAddr < b->oldAddr;
+      return std::pair(a->oldAddr, a->size != 0) <
+             std::pair(b->oldAddr, b->size != 0);
     });
     auto relsOr =
         obj->relocations<XCOFFSectionHeader32, XCOFFRelocation32>(sec);

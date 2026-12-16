@@ -33,11 +33,12 @@ lld_target_link_libraries(lld
   lldMinGW
   lldWasm
   lldXCOFF
+  lldPEF
   )
 
 if(NOT LLD_SYMLINKS_TO_CREATE)
   set(LLD_SYMLINKS_TO_CREATE
-      lld-link ld.lld ld64.lld wasm-ld xcoff-ld)
+      lld-link ld.lld ld64.lld wasm-ld xcoff-ld pef-ld)
 endif()
 
 foreach(link ${LLD_SYMLINKS_TO_CREATE})

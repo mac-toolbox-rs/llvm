@@ -215,6 +215,7 @@ add_subdirectory(MachO)
 add_subdirectory(MinGW)
 add_subdirectory(wasm)
 add_subdirectory(XCOFF)
+add_subdirectory(PEF)
 
 # Files that still have static initializers or destructors. Remove a file once
 # it has none, so that it cannot regain them.
@@ -233,7 +234,8 @@ if (LLD_LIB_WERROR_GLOBAL_CTORS)
       wasm/Driver.cpp
       wasm/InputFiles.cpp
       XCOFF/Driver.cpp
-      TARGET_DIRECTORY lldMachO lldWasm lldXCOFF
+      PEF/Driver.cpp
+      TARGET_DIRECTORY lldMachO lldWasm lldXCOFF lldPEF
       PROPERTIES COMPILE_OPTIONS -Wno-global-constructors)
 endif()
 

@@ -1,0 +1,621 @@
+//===- Driver.cpp ---------------------------------------------------------===//
+//
+// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+// See https://llvm.org/LICENSE.txt for license information.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//
+//===----------------------------------------------------------------------===//
+//
+// A linker for classic Mac OS on PowerPC. It links the XCOFF objects that
+// clang --target=powerpc-apple-macos9 makes into a PEF container (a Code
+// Fragment Manager application), and wraps it as a Mac file with a 'cfrg' and
+// a 'SIZE' resource, in MacBinary form.
+//
+// The objects are read by the XCOFF linker's input code. What differs from
+// AIX is where undefined symbols come from, and the output:
+//
+// - A symbol that no object defines is imported from a shared library
+//   (InterfaceLib and friends). The names each library exports come from an
+//   import index, a JSON file that maps a library to its functions and data.
+// - The Mac OS headers give each Toolbox function the assembler name
+//   __imp_X. A reference to it goes to a definition of __imp_X if the
+//   program has one, else to the import X, else to a program definition of X.
+// - Csects that nothing reaches from the entry point or the constructor and
+//   destructor tables are removed.
+//
+//===----------------------------------------------------------------------===//
+
+#include "Config.h"
+#include "lld/Common/Args.h"
+#include "lld/Common/CommonLinkerContext.h"
+#include "lld/Common/ErrorHandler.h"
+#include "lld/Common/Memory.h"
+#include "lld/Common/Version.h"
+#include "llvm/ADT/CachedHashString.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/StringExtras.h"
+#include "llvm/BinaryFormat/Magic.h"
+#include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/StringSaver.h"
+
+using namespace llvm;
+using namespace llvm::object;
+using lld::xcoff::symtabFind;
+using lld::xcoff::SymRef;
+
+namespace lld::pef {
+Ctx ctx;
+
+namespace {
+constexpr StringLiteral importPrefix = "__imp_";
+
+// The bounds of the constructor and destructor tables, which the linker
+// defines when the program does not.
+constexpr StringLiteral tableSymbols[] = {
+    "__preinit_array_start",  "__preinit_array_end", "__init_array_start",
+    "__init_array_end",       "__bothinit_array_start",
+    "__bothinit_array_end",   "__fini_array_start",  "__fini_array_end"};
+
+// The global names that an object defines and refers to.
+struct Names {
+  std::vector<StringRef> defined, referenced;
+};
+
+// A member of an archive, which is linked when the program needs it.
+struct Member {
+  StringRef archive;
+  MemoryBufferRef mb;
+  bool scanned = false;
+  bool linked = false;
+  Names names;
+};
+
+class LinkerDriver {
+public:
+  void linkerMain(ArrayRef<const char *> args);
+
+private:
+  bool parseArgs(ArrayRef<const char *> args);
+  void addFile(StringRef path);
+  void addLibrary(StringRef name);
+  void addObject(MemoryBufferRef mb, StringRef archiveName, const Names &names);
+  void selectMembers();
+  void readImports(StringRef path);
+  void resolveUndefined();
+  void makeTables();
+  void markLive();
+
+  std::vector<std::string> inputs; // files and "-l" names, in order
+  std::vector<MemoryBufferRef> objectFiles;
+  std::vector<Member> pool; // the members of all archives, in order
+  DenseSet<CachedHashStringRef> defined, wanted;
+};
+
+std::optional<MemoryBufferRef> readFile(StringRef path) {
+  auto mbOrErr = MemoryBuffer::getFile(path, /*IsText=*/false,
+                                       /*RequiresNullTerminator=*/false);
+  if (auto ec = mbOrErr.getError()) {
+    error("cannot open " + path + ": " + ec.message());
+    return std::nullopt;
+  }
+  MemoryBufferRef ref = (*mbOrErr)->getMemBufferRef();
+  xcoff::ctx.buffers.push_back(std::move(*mbOrErr));
+  return ref;
+}
+
+bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
+  BumpPtrAllocator alloc;
+  StringSaver saver(alloc);
+  SmallVector<const char *, 64> args(argsArr.begin() + 1, argsArr.end());
+  cl::ExpansionContext ectx(saver.getAllocator(), cl::TokenizeGNUCommandLine);
+  if (Error e = ectx.expandResponseFiles(args)) {
+    error(toString(std::move(e)));
+    return false;
+  }
+  std::vector<std::string> owned(args.begin(), args.end());
+
+  Config &c = ctx.arg;
+  for (size_t i = 0; i < owned.size(); ++i) {
+    StringRef a = owned[i];
+    // Give the value of an option written as "--opt value", "--opt=value"
+    // or, for a single letter, "-oValue".
+    auto value = [&](StringRef opt) -> std::optional<std::string> {
+      if (a == opt) {
+        if (i + 1 >= owned.size()) {
+          error("missing argument to " + opt);
+          return std::string();
+        }
+        return owned[++i];
+      }
+      if (opt.starts_with("--")) {
+        if (a.starts_with(opt) && a[opt.size()] == '=')
+          return a.substr(opt.size() + 1).str();
+        return std::nullopt;
+      }
+      if (a.starts_with(opt))
+        return a.substr(opt.size()).str();
+      return std::nullopt;
+    };
+
+    if (a == "--version" || a == "-v") {
+      message(getLLDVersion() + " (PEF linker)");
+      if (a == "--version")
+        return false;
+      continue;
+    }
+    if (a == "--verbose") {
+      c.verbose = true;
+    } else if (a == "--carbon") {
+      c.carbon = true;
+    } else if (a == "--background-only") {
+      c.backgroundOnly = true;
+    } else if (a == "--gc-sections") {
+      c.gc = true;
+    } else if (a == "--no-gc-sections") {
+      c.gc = false;
+    } else if (auto v = value("--imports")) {
+      c.importFiles.push_back(*v);
+    } else if (auto v = value("--name")) {
+      c.name = *v;
+    } else if (auto v = value("--creator")) {
+      c.creator = *v;
+    } else if (auto v = value("--type")) {
+      c.type = *v;
+    } else if (auto v = value("--pef")) {
+      c.pefFile = *v;
+    } else if (auto v = value("--map")) {
+      c.mapFile = *v;
+    } else if (a == "--stack-paint") {
+      c.stackPaint = true;
+    } else if (auto v = value("--size")) {
+      if (StringRef(*v).getAsInteger(10, c.sizeKB) || c.sizeKB > 0x3fffff)
+        error("bad memory partition size in " + a);
+    } else if (auto v = value("--min-size")) {
+      uint32_t kb;
+      if (StringRef(*v).getAsInteger(10, kb) || kb > 0x3fffff)
+        error("bad memory partition size in " + a);
+      else
+        c.minSizeKB = kb;
+    } else if (auto v = value("--stack")) {
+      if (StringRef(*v).getAsInteger(10, c.stack))
+        error("bad stack size in " + a);
+    } else if (auto v = value("--entry")) {
+      c.entry = *v;
+    } else if (a.starts_with("--")) {
+      warn("ignoring unknown option " + a);
+    } else if (auto v = value("-o")) {
+      c.outputFile = *v;
+    } else if (auto v = value("-e")) {
+      c.entry = *v;
+    } else if (auto v = value("-L")) {
+      c.searchPaths.push_back(*v);
+    } else if (auto v = value("-l")) {
+      inputs.push_back("-l" + *v);
+    } else if (a.starts_with("-")) {
+      warn("ignoring unknown option " + a);
+    } else {
+      inputs.push_back(a.str());
+    }
+  }
+  if (c.sizeKB == 0)
+    error("--size 0: the partition must be at least 1 KiB");
+  if (c.minSizeKB && (*c.minSizeKB == 0 || *c.minSizeKB > c.sizeKB))
+    error("--min-size " + Twine(*c.minSizeKB) +
+          ": the minimum partition must be from 1 to --size (" +
+          Twine(c.sizeKB) + ") KiB");
+  if (c.stack && c.stack < minStack)
+    error("--stack " + Twine(c.stack) + ": the stack must be at least " +
+          Twine(minStack) + " bytes");
+  if (errorCount())
+    return false;
+  if (c.outputFile.empty() && c.pefFile.empty()) {
+    error("no output file (-o)");
+    return false;
+  }
+  if (inputs.empty()) {
+    error("no input files");
+    return false;
+  }
+  return true;
+}
+
+// Read the symbol table of an XCOFF object for the global names. An object
+// that cannot be read gives none: the error comes when it is linked.
+Names scanNames(MemoryBufferRef mb) {
+  Names names;
+  if (identify_magic(mb.getBuffer()) != file_magic::xcoff_object_32)
+    return names;
+  Expected<std::unique_ptr<ObjectFile>> objOr =
+      ObjectFile::createObjectFile(mb);
+  if (!objOr) {
+    consumeError(objOr.takeError());
+    return names;
+  }
+  auto *obj = cast<XCOFFObjectFile>(objOr->get());
+  uint32_t nsyms = obj->getNumberOfSymbolTableEntries();
+  for (uint32_t i = 0; i < nsyms;) {
+    DataRefImpl d;
+    d.p = obj->getSymbolEntryAddressByIndex(i);
+    XCOFFSymbolRef sym(d, obj);
+    i += 1 + sym.getNumberOfAuxEntries();
+    XCOFF::StorageClass sc = sym.getStorageClass();
+    if (sc != XCOFF::C_EXT && sc != XCOFF::C_WEAKEXT)
+      continue;
+    Expected<StringRef> name = sym.getName();
+    Expected<XCOFFCsectAuxRef> aux = sym.getXCOFFCsectAuxRef();
+    if (!name || !aux) {
+      consumeError(name.takeError());
+      consumeError(aux.takeError());
+      continue;
+    }
+    if (aux->getSymbolType() == XCOFF::XTY_ER)
+      names.referenced.push_back(*name);
+    else if (sym.getSectionNumber() != XCOFF::N_DEBUG)
+      names.defined.push_back(*name);
+  }
+  return names;
+}
+
+void LinkerDriver::addObject(MemoryBufferRef mb, StringRef archiveName,
+                             const Names &names) {
+  ObjFile *f = make<ObjFile>(mb, archiveName);
+  xcoff::ctx.objects.push_back(f);
+  f->parse();
+  for (StringRef n : names.defined)
+    defined.insert(CachedHashStringRef(n));
+  for (StringRef n : names.referenced)
+    wanted.insert(CachedHashStringRef(n));
+}
+
+void LinkerDriver::addFile(StringRef path) {
+  std::optional<MemoryBufferRef> mb = readFile(path);
+  if (!mb)
+    return;
+  switch (identify_magic(mb->getBuffer())) {
+  case file_magic::archive: {
+    Expected<std::unique_ptr<Archive>> aOr = Archive::create(*mb);
+    if (!aOr) {
+      error(path + ": " + toString(aOr.takeError()));
+      return;
+    }
+    Error err = Error::success();
+    for (const Archive::Child &child : (*aOr)->children(err)) {
+      Expected<MemoryBufferRef> member = child.getMemoryBufferRef();
+      if (!member) {
+        error(path + ": " + toString(member.takeError()));
+        continue;
+      }
+      // Other members, such as the metadata of a Rust library, are not for
+      // the linker.
+      if (identify_magic(member->getBuffer()) == file_magic::xcoff_object_32)
+        pool.push_back({mb->getBufferIdentifier(), *member});
+    }
+    if (err)
+      error(path + ": " + toString(std::move(err)));
+    xcoff::ctx.archives.push_back(std::move(*aOr));
+    return;
+  }
+  case file_magic::xcoff_object_32:
+    objectFiles.push_back(*mb);
+    return;
+  default:
+    error(path + ": not a 32-bit XCOFF object or an archive");
+    return;
+  }
+}
+
+void LinkerDriver::addLibrary(StringRef name) {
+  for (const std::string &dir : ctx.arg.searchPaths) {
+    SmallString<128> p(dir);
+    sys::path::append(p, "lib" + name + ".a");
+    if (sys::fs::exists(p)) {
+      addFile(p);
+      return;
+    }
+  }
+  error("unable to find library -l" + name);
+}
+
+// Link the archive members that the program needs. A member is linked when
+// it defines a symbol that the objects linked so far refer to and none of
+// them defines, until no more members are needed. The archives are searched
+// together, each time from the first one: members may refer to each other in
+// any order, and a symbol that two archives define (memcpy in the C library
+// and in the runtime library) comes from the first.
+//
+// A member can stand in for an import: the libraries are not asked here.
+void LinkerDriver::selectMembers() {
+  auto needed = [&](const Member &m) {
+    return llvm::any_of(m.names.defined, [&](StringRef n) {
+      CachedHashStringRef key(n);
+      return wanted.count(key) && !defined.count(key);
+    });
+  };
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (Member &m : pool) {
+      if (m.linked)
+        continue;
+      if (!m.scanned) {
+        m.names = scanNames(m.mb);
+        m.scanned = true;
+      }
+      if (!needed(m))
+        continue;
+      if (ctx.arg.verbose)
+        message("linking " + m.mb.getBufferIdentifier() + " of " + m.archive);
+      addObject(m.mb, m.archive, m.names);
+      m.linked = true;
+      changed = true;
+      break;
+    }
+  }
+}
+
+// Read an import index: {"LibName": {"func": [...], "data": [...],
+// "weak": bool}, ...}. When two libraries export a name, InterfaceLib has it
+// first, and Apple's private libraries (with names such as
+// "Apple;Carbon;Networking", which export public calls again) last. CarbonLib
+// is left out, or with --carbon comes before all others.
+void LinkerDriver::readImports(StringRef path) {
+  std::optional<MemoryBufferRef> mb = readFile(path);
+  if (!mb)
+    return;
+  Expected<json::Value> v = json::parse(mb->getBuffer());
+  if (!v) {
+    error(path + ": " + toString(v.takeError()));
+    return;
+  }
+  const json::Object *libs = v->getAsObject();
+  if (!libs) {
+    error(path + ": not an import index");
+    return;
+  }
+  std::vector<StringRef> order;
+  for (const auto &kv : *libs)
+    if (ctx.arg.carbon || kv.first != "CarbonLib")
+      order.push_back(kv.first);
+  auto rank = [](StringRef n) {
+    return std::tuple(n != "CarbonLib", n != "InterfaceLib", n.contains(';'),
+                      n);
+  };
+  llvm::sort(order,
+             [&](StringRef a, StringRef b) { return rank(a) < rank(b); });
+  for (StringRef lib : order) {
+    const json::Object *o = libs->getObject(lib);
+    if (!o) {
+      error(path + ": bad entry for " + lib);
+      continue;
+    }
+    bool weak = o->getBoolean("weak").value_or(false);
+    for (StringRef kind : {"func", "data"}) {
+      const json::Array *names = o->getArray(kind);
+      if (!names)
+        continue;
+      for (const json::Value &n : *names) {
+        std::optional<StringRef> name = n.getAsString();
+        if (!name)
+          continue;
+        auto [it, inserted] = ctx.exports.try_emplace(*name, nullptr);
+        if (!inserted)
+          continue;
+        auto *sym = make<ImportSym>();
+        sym->lib = lib.str();
+        sym->name = name->str();
+        sym->func = kind == "func";
+        sym->weak = weak;
+        it->second = sym;
+      }
+    }
+  }
+}
+
+// Say what each symbol that no object defines is: one of the bounds of the
+// constructor and destructor tables, an import, or (for a Toolbox function
+// that no library exports) a function of the program. What is left is an
+// error where live code uses it, or 0 where all references are weak.
+void LinkerDriver::resolveUndefined() {
+  for (auto &e : xcoff::ctx.symtab) {
+    Symbol *s = e.second;
+    if (s->kind != Symbol::Undefined)
+      continue;
+    if (llvm::is_contained(tableSymbols, s->name)) {
+      s->kind = Symbol::Defined;
+      s->csect = ctx.tables; // makeTables sets the offset
+      continue;
+    }
+    StringRef bare = s->name;
+    bool code = bare.consume_front(".");
+    bool toolbox = bare.consume_front(importPrefix);
+    auto it = ctx.exports.find(bare);
+    if (it != ctx.exports.end()) {
+      s->kind = Symbol::Imported;
+      ctx.imports[s] = {it->second, code};
+      continue;
+    }
+    if (!toolbox)
+      continue;
+    Symbol *alt = symtabFind(((code ? "." : "") + bare).str());
+    if (alt && alt->kind == Symbol::Defined) {
+      s->kind = Symbol::Defined;
+      s->csect = alt->csect;
+      s->offset = alt->offset;
+    }
+  }
+}
+
+// clang names each static constructor's descriptor __sinit<priority>_... and
+// each destructor's __sterm<priority>_..., with the priority as 8 hex digits,
+// for the AIX binder to collect. Collect them into one table, lowest priority
+// first and then in link order: the C library runs it between
+// __init_array_start and __init_array_end, and __fini_array_start and
+// __fini_array_end (backwards).
+void LinkerDriver::makeTables() {
+  DenseSet<Symbol *> seen;
+  std::vector<std::pair<uint32_t, Symbol *>> inits, finis;
+  for (ObjFile *f : xcoff::ctx.objects) {
+    for (const SymRef &r : f->syms) {
+      Symbol *s = r.sym;
+      if (!s || !r.csect || s->kind != Symbol::Defined ||
+          s->csect->smc != XCOFF::XMC_DS)
+        continue;
+      bool init = s->name.starts_with("__sinit");
+      if (!init && !s->name.starts_with("__sterm"))
+        continue;
+      uint32_t priority;
+      if (s->name.substr(7, 8).getAsInteger(16, priority) ||
+          !seen.insert(s).second)
+        continue;
+      (init ? inits : finis).push_back({priority, s});
+    }
+  }
+  for (auto *list : {&inits, &finis}) {
+    llvm::stable_sort(*list, llvm::less_first());
+    for (auto [priority, s] : *list)
+      (list == &inits ? ctx.inits : ctx.finis).push_back(s);
+  }
+
+  InputCsect *c = ctx.tables;
+  c->size = 4 * (ctx.inits.size() + ctx.finis.size());
+  uint32_t ni = 4 * ctx.inits.size();
+  for (StringRef name : tableSymbols) {
+    Symbol *s = symtabFind(name);
+    if (!s || s->kind != Symbol::Defined || s->csect != c)
+      continue;
+    if (name == "__init_array_end" || name == "__bothinit_array_end" ||
+        name == "__fini_array_start")
+      s->offset = ni;
+    else if (name == "__fini_array_end")
+      s->offset = c->size;
+  }
+}
+
+// Mark the csects that the program reaches. A reference by name goes to the
+// chosen definition, so of the copies of a weak csect (an inline function,
+// a template, type information) only that one stays.
+void LinkerDriver::markLive() {
+  std::vector<InputCsect *> work;
+  // Without --gc-sections every csect stays, also the copies of a common
+  // symbol that another object's definition replaced.
+  std::vector<InputCsect *> all;
+  for (ObjFile *f : xcoff::ctx.objects)
+    for (InputCsect *c : f->csects)
+      if (c->live || !ctx.arg.gc)
+        all.push_back(c);
+  for (InputCsect *c : all)
+    c->live = false;
+
+  auto mark = [&](InputCsect *c) {
+    if (c && !c->live) {
+      c->live = true;
+      work.push_back(c);
+    }
+  };
+  for (InputCsect *c : all)
+    if (!ctx.arg.gc || c->isTOCAnchor())
+      mark(c);
+  ctx.tables->live = true;
+  for (Symbol *s : ctx.inits)
+    mark(s->csect);
+  for (Symbol *s : ctx.finis)
+    mark(s->csect);
+  mark(symtabFind(ctx.arg.entry)->csect);
+
+  while (!work.empty()) {
+    InputCsect *c = work.back();
+    work.pop_back();
+    for (const xcoff::Reloc &r : c->relocs) {
+      const SymRef &ref = c->file->syms[r.symIdx];
+      if (!ref.sym)
+        mark(ref.csect);
+      else if (ref.sym->kind == Symbol::Defined)
+        mark(ref.sym->csect);
+    }
+  }
+}
+
+void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
+  if (!parseArgs(args))
+    return;
+  Config &c = ctx.arg;
+
+  // The import index is imports.json in a library directory, unless
+  // --imports names it.
+  if (c.importFiles.empty()) {
+    for (const std::string &dir : c.searchPaths) {
+      SmallString<128> p(dir);
+      sys::path::append(p, "imports.json");
+      if (sys::fs::exists(p)) {
+        c.importFiles.push_back(std::string(p));
+        break;
+      }
+    }
+  }
+  for (const std::string &path : c.importFiles)
+    readImports(path);
+
+  ctx.tables = make<InputCsect>();
+  ctx.tables->name = "__array_tables";
+  ctx.tables->smc = XCOFF::XMC_RW;
+  ctx.tables->symType = XCOFF::XTY_SD;
+  ctx.tables->alignLog2 = 2;
+  ctx.tables->out = OutKind::Data;
+
+  for (const std::string &in : inputs) {
+    StringRef s = in;
+    if (s.consume_front("-l"))
+      addLibrary(s);
+    else
+      addFile(s);
+  }
+  if (errorCount())
+    return;
+
+  // The objects named on the command line, then the archive members that
+  // they and the entry point need.
+  for (MemoryBufferRef mb : objectFiles)
+    addObject(mb, "", scanNames(mb));
+  wanted.insert(CachedHashStringRef(saver().save(c.entry)));
+  selectMembers();
+  if (errorCount())
+    return;
+
+  resolveUndefined();
+  makeTables();
+
+  Symbol *e = symtabFind(c.entry);
+  if (!e || e->kind != Symbol::Defined) {
+    error("entry point " + c.entry + " is not defined");
+    return;
+  }
+  if (e->csect->smc != XCOFF::XMC_DS) {
+    error("entry point " + c.entry + " has no function descriptor");
+    return;
+  }
+
+  markLive();
+  writeResult();
+}
+} // namespace
+
+bool link(ArrayRef<const char *> args, raw_ostream &stdoutOS,
+          raw_ostream &stderrOS, bool exitEarly, bool disableOutput) {
+  auto *context = new CommonLinkerContext;
+  context->e.initialize(stdoutOS, stderrOS, exitEarly, disableOutput);
+  context->e.cleanupCallback = []() {
+    ctx.reset();
+    xcoff::ctx.reset();
+  };
+  context->e.logName = args::getFilenameWithoutExe(args[0]);
+  context->e.errorLimitExceededMsg = "too many errors emitted, stopping now";
+
+  ctx.reset();
+  xcoff::ctx.reset();
+  LinkerDriver().linkerMain(args);
+  return errorCount() == 0;
+}
+} // namespace lld::pef

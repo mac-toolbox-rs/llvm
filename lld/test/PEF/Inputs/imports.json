@@ -1,0 +1,5 @@
+{
+  "InterfaceLib": {"func": ["SysBeep", "NewPtr"], "data": ["qd"]},
+  "ThreadsLib": {"func": ["YieldToAnyThread"], "data": [], "weak": true},
+  "CarbonLib": {"func": ["SysBeep"], "data": []}
+}

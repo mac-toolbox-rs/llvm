@@ -20,6 +20,7 @@
 //  - lld-link:  COFF (Windows)
 //  - ld-wasm:   WebAssembly
 //  - ld-xcoff:  XCOFF (AIX)
+//  - ld-pef:    PEF (classic Mac OS on PowerPC)
 //
 // lld can be invoked as "lld" along with "-flavor" option. This is for
 // backward compatibility and not recommended.
@@ -73,6 +74,7 @@ LLD_HAS_DRIVER(mingw)
 LLD_HAS_DRIVER(macho)
 LLD_HAS_DRIVER(wasm)
 LLD_HAS_DRIVER(xcoff)
+LLD_HAS_DRIVER(pef)
 
 int lld_main(int argc, char **argv, const llvm::ToolContext &) {
   sys::Process::UseANSIEscapeCodes(true);
