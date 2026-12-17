@@ -260,36 +260,40 @@ MVT M68kTargetLowering::getScalarShiftAmountTy(const DataLayout &DL,
 #define GET_CALLING_CONV_IMPL
 #include "M68kGenCallingConv.inc"
 
-enum StructReturnType { NotStructReturn, RegStructReturn, StackStructReturn };
-
-// On AmigaOS and Atari TOS the hidden struct-return pointer is passed in A1, as
-// with gcc, so it's never on the stack for the callee to pop.
-static StructReturnType
-callIsStructReturn(const SmallVectorImpl<ISD::OutputArg> &Outs,
-                   bool SRetInReg) {
-  if (Outs.empty())
-    return NotStructReturn;
-
-  const ISD::ArgFlagsTy &Flags = Outs[0].Flags;
-  if (!Flags.isSRet())
-    return NotStructReturn;
-  if (Flags.isInReg() || SRetInReg)
-    return RegStructReturn;
-  return StackStructReturn;
+/// Return true if the call returns its result through a hidden struct-return
+/// pointer (its first argument). Whether the callee pops that pointer is a
+/// separate question: see hasCalleePopSRet.
+static bool callIsStructReturn(const SmallVectorImpl<ISD::OutputArg> &Outs) {
+  return !Outs.empty() && Outs[0].Flags.isSRet();
 }
 
-/// Determines whether a function uses struct return semantics.
-static StructReturnType
-argsAreStructReturn(const SmallVectorImpl<ISD::InputArg> &Ins, bool SRetInReg) {
-  if (Ins.empty())
-    return NotStructReturn;
-
-  const ISD::ArgFlagsTy &Flags = Ins[0].Flags;
-  if (!Flags.isSRet())
-    return NotStructReturn;
-  if (Flags.isInReg() || SRetInReg)
-    return RegStructReturn;
-  return StackStructReturn;
+/// Return true if the callee pops the hidden struct-return pointer when it
+/// returns (and the caller therefore must not). The rule is that of the i386
+/// System V ABI, from which this backend's C convention derives: a
+/// struct-return pointer that the caller pushed on the stack is popped by the
+/// callee.
+///
+/// What decides is where the calling convention put the pointer, not the
+/// argument's flags: a pointer that was passed in a register was never pushed,
+/// so there is nothing to pop. fastcc passes it in A0 (the optimizer turns
+/// internal functions into fastcc ones, so this is the common case in
+/// optimized code), the gcc ABI of AmigaOS, Atari TOS, NeXTSTEP and OS-9
+/// passes it in A1, and the C convention passes an 'inreg' one in D0. Popping
+/// four bytes there would make the callee store its return address over the
+/// caller's 0(%sp) and return with the stack pointer four bytes too high.
+///
+/// LowerFormalArguments (how many bytes the return pops) and LowerCall (how
+/// many bytes the caller counts as popped) must agree, so both ask here, with
+/// the locations that the same calling convention assigned on each side.
+template <typename T>
+static bool hasCalleePopSRet(const SmallVectorImpl<T> &Args,
+                             const SmallVectorImpl<CCValAssign> &ArgLocs) {
+  static_assert(std::is_same_v<T, ISD::OutputArg> ||
+                    std::is_same_v<T, ISD::InputArg>,
+                "requires ISD::OutputArg or ISD::InputArg");
+  if (Args.empty() || ArgLocs.empty())
+    return false;
+  return Args.front().Flags.isSRet() && ArgLocs.front().isMemLoc();
 }
 
 /// Make a copy of an aggregate at address specified by "Src" to address
@@ -613,7 +617,7 @@ SDValue M68kTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   bool IsVarArg = CLI.IsVarArg;
 
   MachineFunction &MF = DAG.getMachineFunction();
-  StructReturnType SR = callIsStructReturn(Outs, Subtarget.hasGccClassicABI());
+  bool IsStructRet = callIsStructReturn(Outs);
   bool IsSibcall = false;
   M68kMachineFunctionInfo *MFI = MF.getInfo<M68kMachineFunctionInfo>();
   // const M68kRegisterInfo *TRI = Subtarget.getRegisterInfo();
@@ -645,7 +649,7 @@ SDValue M68kTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   } else if (IsTailCall) {
     // Check if it's really possible to do a tail call.
     IsTailCall = IsEligibleForTailCallOptimization(
-        Callee, CallConv, IsVarArg, SR != NotStructReturn,
+        Callee, CallConv, IsVarArg, IsStructRet,
         MF.getFunction().hasStructRetAttr(), CLI.RetTy, Outs, OutVals, Ins,
         DAG);
 
@@ -979,9 +983,10 @@ SDValue M68kTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   } else if (M68k::isCalleePop(CallConv, IsVarArg,
                         DAG.getTarget().Options.GuaranteedTailCallOpt)) {
     NumBytesForCalleeToPop = NumBytes; // Callee pops everything
-  } else if (!canGuaranteeTCO(CallConv) && SR == StackStructReturn) {
-    // If this is a call to a struct-return function, the callee
-    // pops the hidden struct pointer, so we have to push it back.
+  } else if (!canGuaranteeTCO(CallConv) && hasCalleePopSRet(Outs, ArgLocs)) {
+    // If this is a call to a struct-return function that takes the hidden
+    // struct pointer on the stack, the callee pops that pointer, so we have
+    // to push it back.
     NumBytesForCalleeToPop = 4;
   } else {
     NumBytesForCalleeToPop = 0; // Callee pops nothing.
@@ -1183,10 +1188,9 @@ SDValue M68kTargetLowering::LowerFormalArguments(
     MMFI->setBytesToPopOnReturn(StackSize); // Callee pops everything.
   } else {
     MMFI->setBytesToPopOnReturn(0); // Callee pops nothing.
-    // If this is an sret function, the return should pop the hidden pointer.
-    if (!canGuaranteeTCO(CCID) &&
-        argsAreStructReturn(Ins, Subtarget.hasGccClassicABI()) ==
-            StackStructReturn)
+    // If this is an sret function that takes the hidden pointer on the stack,
+    // the return should pop it.
+    if (!canGuaranteeTCO(CCID) && hasCalleePopSRet(Ins, ArgLocs))
       MMFI->setBytesToPopOnReturn(4);
   }
 
