@@ -60,6 +60,15 @@ struct InputCsect {
   bool isTOCAnchor() const { return smc == llvm::XCOFF::XMC_TC0; }
 };
 
+// A DWARF section of an object. The XCOFF linker leaves these out; the PEF
+// linker can link them into a debug file (see Ctx::keepDebug).
+struct DebugSection {
+  uint32_t subtype = 0; // SSUBTYP_*
+  llvm::StringRef name;
+  llvm::ArrayRef<uint8_t> data;
+  std::vector<Reloc> relocs; // vaddr is the offset in the section
+};
+
 // What an input symbol table index refers to.
 struct SymRef {
   Symbol *sym = nullptr;       // set for external symbols
@@ -67,6 +76,7 @@ struct SymRef {
   uint32_t value = 0;          // n_value in the input object
   bool absolute = false;       // N_ABS local symbol
   bool valid = false;
+  int dwarf = -1; // for a C_DWARF symbol: its index in debugSections
 };
 
 class ObjFile {
@@ -81,6 +91,7 @@ public:
   std::unique_ptr<llvm::object::XCOFFObjectFile> obj;
   std::vector<InputCsect *> csects;
   std::vector<SymRef> syms; // indexed by raw symbol table index
+  std::vector<DebugSection> debugSections; // only with Ctx::keepDebug
 };
 
 std::string toString(const ObjFile *f);

@@ -19,6 +19,12 @@
 // the data section. Code reaches data through the TOC (r2), and other code
 // with relative branches.
 //
+// A PEF container has no place for symbols or debug information. With
+// --debug-file they go to a file of their own, for a debugger on another
+// machine: an XCOFF file with the two sections as they are in the container,
+// a symbol for every csect and global name, and the objects' DWARF sections
+// linked to match.
+//
 //===----------------------------------------------------------------------===//
 
 #include "Config.h"
@@ -85,6 +91,7 @@ private:
   std::vector<uint8_t> makePEF();
   void setStack();
   void checkMemory();
+  std::vector<uint8_t> makeDebugFile();
 
   std::vector<InputCsect *> code, data, toc, bss;
   DenseMap<InputCsect *, InputCsect *> alias; // merged TOC entries
@@ -658,6 +665,233 @@ void Writer::checkMemory() {
         (c.stack ? ", or a smaller --stack" : ""));
 }
 
+// The addresses that the debug file gives the two PEF sections. They are
+// AIX's, and are not 0 so that an address of 0 in the DWARF means "removed".
+// A debugger moves each section to where the Code Fragment Manager put it.
+constexpr uint32_t debugTextBase = 0x10000000;
+constexpr uint32_t debugDataBase = 0x20000000;
+
+// Make the debug file: an XCOFF file that holds
+//
+//   .text    the code section, at debugTextBase
+//   .data    the data section's initialized part, at debugDataBase
+//   .bss     its zeroed part, right after .data
+//   .dw*     the DWARF sections of every object that has live csects, one
+//            object's after another's, with their relocations applied
+//
+// and a symbol table: a csect symbol for each csect and each glue stub, and
+// a label for each global name inside a csect.
+//
+// An address in the DWARF of a csect that was removed becomes 0, or 1 in the
+// range and location lists, where a pair of zeros ends a list.
+std::vector<uint8_t> Writer::makeDebugFile() {
+  auto debugAddr = [&](const InputCsect *c, uint32_t off) {
+    return (isCode(c) ? debugTextBase : debugDataBase) + c->outAddr + off;
+  };
+
+  // Link the DWARF sections.
+  struct Dwarf {
+    uint32_t subtype;
+    StringRef name;
+    std::vector<uint8_t> body;
+  };
+  std::vector<Dwarf> dwarf;
+  bool warned = false;
+  for (ObjFile *f : xcoff::ctx.objects) {
+    if (f->debugSections.empty() ||
+        llvm::none_of(f->csects, [](InputCsect *c) { return c->live; }))
+      continue;
+    // Where each of the object's sections goes: the output section, and the
+    // offset in it.
+    std::vector<std::pair<size_t, uint32_t>> place;
+    for (const xcoff::DebugSection &d : f->debugSections) {
+      size_t i = 0;
+      while (i < dwarf.size() && dwarf[i].subtype != d.subtype)
+        ++i;
+      if (i == dwarf.size())
+        dwarf.push_back({d.subtype, d.name, {}});
+      place.push_back({i, (uint32_t)dwarf[i].body.size()});
+      dwarf[i].body.insert(dwarf[i].body.end(), d.data.begin(), d.data.end());
+    }
+    for (size_t di = 0; di < f->debugSections.size(); ++di) {
+      const xcoff::DebugSection &d = f->debugSections[di];
+      Dwarf &out = dwarf[place[di].first];
+      uint32_t tombstone =
+          d.subtype == SSUBTYP_DWRNGES || d.subtype == SSUBTYP_DWLOC ? 1 : 0;
+      for (const xcoff::Reloc &r : d.relocs) {
+        if (r.type != R_POS || r.bitLength() != 32 ||
+            (uint64_t)r.vaddr + 4 > d.data.size() ||
+            r.symIdx >= f->syms.size()) {
+          if (!warned)
+            warn(toString(f) + ": " + d.name + "+0x" + utohexstr(r.vaddr) +
+                 ": unsupported relocation in debug information");
+          warned = true;
+          continue;
+        }
+        uint8_t *p = &out.body[place[di].second + r.vaddr];
+        const SymRef &ref = f->syms[r.symIdx];
+        if (ref.dwarf >= 0) {
+          // An offset in one of the object's own DWARF sections.
+          write32be(p, read32be(p) + place[ref.dwarf].second);
+          continue;
+        }
+        const InputCsect *c = nullptr;
+        uint32_t off = 0;
+        if (ref.sym) {
+          if (ref.sym->kind == Symbol::Defined) {
+            c = ref.sym->csect;
+            off = ref.sym->offset;
+          }
+        } else if (ref.csect) {
+          c = ref.csect;
+          off = ref.value - c->oldAddr;
+        }
+        if (!c || !c->live || c->out == OutKind::Discard)
+          write32be(p, tombstone);
+        else
+          write32be(p, debugAddr(c, off) + read32be(p) - ref.value);
+      }
+    }
+  }
+
+  // The symbols.
+  struct Sym {
+    StringRef name;
+    uint32_t value;
+    int16_t section;
+    uint8_t storage;
+    uint8_t type; // XTY_* and the alignment
+    uint8_t smc;
+    uint32_t length; // of a csect; for a label, the index of its csect
+  };
+  constexpr int16_t snText = 1, snData = 2, snBss = 3;
+  std::vector<Sym> syms;
+  DenseMap<const InputCsect *, uint32_t> csectSym;
+  std::optional<uint32_t> anchorSym;
+  for (const std::vector<InputCsect *> *list : {&code, &data, &toc, &bss}) {
+    for (const InputCsect *c : *list) {
+      // Every object has a TOC anchor, and all are at one address: a file
+      // has one.
+      if (c->isTOCAnchor() && anchorSym) {
+        csectSym[c] = *anchorSym;
+        continue;
+      }
+      if (c->isTOCAnchor())
+        anchorSym = syms.size();
+      csectSym[c] = syms.size();
+      int16_t sn =
+          isCode(c) ? snText : c->out == OutKind::Bss ? snBss : snData;
+      uint8_t type = c->out == OutKind::Bss ? XTY_CM : XTY_SD;
+      // The anchor's value is what r2 holds.
+      uint32_t value = debugAddr(c, 0) + (c->isTOCAnchor() ? tocBias : 0);
+      syms.push_back({c->name, value, sn, C_HIDEXT,
+                      (uint8_t)(c->alignLog2 << 3 | type), c->smc, c->size});
+    }
+  }
+  std::vector<std::string> glueNames;
+  glueNames.reserve(glued.size());
+  for (ImportSym *s : glued) {
+    glueNames.push_back("." + s->name);
+    syms.push_back({glueNames.back(), debugTextBase + glueAddr[s], snText,
+                    C_HIDEXT, 2 << 3 | XTY_SD, XMC_GL, sizeof(glue)});
+  }
+  std::vector<const Symbol *> globals;
+  for (const auto &e : xcoff::ctx.symtab)
+    if (e.second->kind == Symbol::Defined && csectSym.count(e.second->csect))
+      globals.push_back(e.second);
+  llvm::sort(globals, [](const Symbol *a, const Symbol *b) {
+    return a->name < b->name;
+  });
+  for (const Symbol *s : globals) {
+    uint32_t owner = csectSym[s->csect];
+    if (s->offset == 0 && s->name == s->csect->name) {
+      syms[owner].storage = C_EXT;
+      continue;
+    }
+    // A csect symbol takes two entries of the symbol table.
+    syms.push_back({s->name, debugAddr(s->csect, s->offset),
+                    syms[owner].section, C_EXT, XTY_LD, s->csect->smc,
+                    2 * owner});
+  }
+
+  // Lay the file out.
+  struct Section {
+    StringRef name;
+    uint32_t addr, size, flags;
+    ArrayRef<uint8_t> body;
+  };
+  std::vector<Section> sections = {
+      {".text", debugTextBase, (uint32_t)codeImg.size(), STYP_TEXT, codeImg},
+      {".data", debugDataBase, dataInit, STYP_DATA, dataImg},
+      {".bss", debugDataBase + dataInit, dataSize - dataInit, STYP_BSS, {}},
+  };
+  for (const Dwarf &d : dwarf)
+    sections.push_back({d.name, 0, (uint32_t)d.body.size(),
+                        STYP_DWARF | d.subtype, d.body});
+
+  constexpr uint32_t fileHeaderSize = 20, sectionHeaderSize = 40;
+  uint64_t pos = fileHeaderSize + sectionHeaderSize * sections.size();
+  std::vector<uint32_t> offsets;
+  for (const Section &s : sections) {
+    pos = alignTo(pos, 4);
+    offsets.push_back(s.body.empty() ? 0 : pos);
+    pos += s.body.size();
+  }
+  uint64_t symOff = alignTo(pos, 2);
+  uint64_t stringsOff = symOff + 2 * SymbolTableEntrySize * syms.size();
+  std::string strings(4, '\0');
+  std::vector<uint32_t> nameOff;
+  for (const Sym &s : syms) {
+    nameOff.push_back(s.name.size() > NameSize ? strings.size() : 0);
+    if (s.name.size() > NameSize) {
+      strings += s.name;
+      strings.push_back('\0');
+    }
+  }
+  if (stringsOff + strings.size() > UINT32_MAX) {
+    error("the debug file would be larger than 4 GiB");
+    return {};
+  }
+  write32be(&strings[0], strings.size());
+
+  std::vector<uint8_t> out(stringsOff + strings.size());
+  uint8_t *p = out.data();
+  write16be(p + 0, XCOFF32);
+  write16be(p + 2, sections.size());
+  write32be(p + 8, symOff);
+  write32be(p + 12, 2 * syms.size());
+  for (size_t i = 0; i < sections.size(); ++i) {
+    const Section &s = sections[i];
+    uint8_t *h = p + fileHeaderSize + sectionHeaderSize * i;
+    memcpy(h, s.name.data(), std::min<size_t>(s.name.size(), NameSize));
+    write32be(h + 8, s.addr);
+    write32be(h + 12, s.addr);
+    write32be(h + 16, s.size);
+    write32be(h + 20, offsets[i]);
+    write32be(h + 36, s.flags);
+    if (!s.body.empty())
+      memcpy(p + offsets[i], s.body.data(), s.body.size());
+  }
+  for (size_t i = 0; i < syms.size(); ++i) {
+    const Sym &s = syms[i];
+    uint8_t *e = p + symOff + 2 * SymbolTableEntrySize * i;
+    if (s.name.size() > NameSize)
+      write32be(e + 4, nameOff[i]);
+    else
+      memcpy(e, s.name.data(), s.name.size());
+    write32be(e + 8, s.value);
+    write16be(e + 12, s.section);
+    e[16] = s.storage;
+    e[17] = 1; // one auxiliary entry: the csect's
+    uint8_t *aux = e + SymbolTableEntrySize;
+    write32be(aux + 0, s.length);
+    aux[10] = s.type;
+    aux[11] = s.smc;
+  }
+  memcpy(p + stringsOff, strings.data(), strings.size());
+  return out;
+}
+
 void writeFile(StringRef path, ArrayRef<uint8_t> bytes) {
   Expected<std::unique_ptr<FileOutputBuffer>> bufOr =
       FileOutputBuffer::create(path, bytes.size());
@@ -730,6 +964,13 @@ void Writer::run() {
     writeFile(c.outputFile,
               makeMacBinary(name, c.type, c.creator, pef,
                             makeResourceFork(resources)));
+  }
+
+  if (!c.debugFile.empty()) {
+    std::vector<uint8_t> debug = makeDebugFile();
+    if (errorCount())
+      return;
+    writeFile(c.debugFile, debug);
   }
 
   if (!c.mapFile.empty()) {
