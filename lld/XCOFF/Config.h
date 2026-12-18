@@ -45,6 +45,9 @@ struct Ctx {
   InputCsect *initArray = nullptr, *finiArray = nullptr;
   std::vector<Symbol *> sinits, sterms;
 
+  // Read the DWARF sections of each object too (ObjFile::debugSections).
+  bool keepDebug = false;
+
   void reset() { *this = Ctx(); }
 };
 

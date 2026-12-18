@@ -169,6 +169,8 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
       c.pefFile = *v;
     } else if (auto v = value("--map")) {
       c.mapFile = *v;
+    } else if (auto v = value("--debug-file")) {
+      c.debugFile = *v;
     } else if (a == "--stack-paint") {
       c.stackPaint = true;
     } else if (auto v = value("--size")) {
@@ -212,6 +214,7 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
           Twine(minStack) + " bytes");
   if (errorCount())
     return false;
+  xcoff::ctx.keepDebug = !c.debugFile.empty();
   if (c.outputFile.empty() && c.pefFile.empty()) {
     error("no output file (-o)");
     return false;

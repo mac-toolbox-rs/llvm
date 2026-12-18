@@ -84,6 +84,29 @@ void ObjFile::parse() {
   uint32_t nsyms = obj->getNumberOfSymbolTableEntries();
   syms.resize(nsyms);
 
+  // The DWARF sections, by section number.
+  std::vector<int> debugOf(sections.size() + 1, -1);
+  if (ctx.keepDebug) {
+    for (size_t si = 0; si < sections.size(); ++si) {
+      const XCOFFSectionHeader32 &sec = sections[si];
+      if ((sec.Flags & 0xffff) != STYP_DWARF || sec.SectionSize == 0)
+        continue;
+      if ((uint64_t)sec.FileOffsetToRawData + sec.SectionSize >
+          mb.getBufferSize()) {
+        error(toString(this) + ": section " + sec.getName() +
+              " is out of bounds");
+        return;
+      }
+      debugOf[si + 1] = debugSections.size();
+      DebugSection d;
+      d.subtype = sec.Flags & 0xffff0000;
+      d.name = sec.getName();
+      d.data = ArrayRef<uint8_t>(base + sec.FileOffsetToRawData,
+                                 sec.SectionSize);
+      debugSections.push_back(std::move(d));
+    }
+  }
+
   for (uint32_t i = 0; i < nsyms;) {
     DataRefImpl d;
     d.p = obj->getSymbolEntryAddressByIndex(i);
@@ -107,6 +130,8 @@ void ObjFile::parse() {
             ref.csect = c;
         ref.valid = ref.csect != nullptr;
       }
+      if (sc == C_DWARF && secNum > 0 && (size_t)secNum <= sections.size())
+        ref.dwarf = debugOf[secNum];
       continue;
     }
 
@@ -247,6 +272,20 @@ void ObjFile::parse() {
   // Attach relocations to the csects that contain them.
   for (size_t si = 0; si < sections.size(); ++si) {
     const XCOFFSectionHeader32 &sec = sections[si];
+    if (debugOf[si + 1] >= 0 && sec.NumberOfRelocations != 0) {
+      auto relsOr =
+          obj->relocations<XCOFFSectionHeader32, XCOFFRelocation32>(sec);
+      if (!relsOr) {
+        error(toString(this) + ": " + toString(relsOr.takeError()));
+        return;
+      }
+      std::vector<Reloc> &out = debugSections[debugOf[si + 1]].relocs;
+      out.reserve(relsOr->size());
+      for (const XCOFFRelocation32 &r : *relsOr)
+        out.push_back({(uint32_t)r.VirtualAddress - sec.VirtualAddress,
+                       (uint32_t)r.SymbolIndex, r.Info, (uint8_t)r.Type});
+      continue;
+    }
     // Debug sections (DWARF, .debug, .except) are not linked.
     if (sec.NumberOfRelocations == 0 ||
         !(sec.Flags & (XCOFF::STYP_TEXT | XCOFF::STYP_DATA)))

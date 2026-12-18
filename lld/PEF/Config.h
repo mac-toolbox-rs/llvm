@@ -45,6 +45,7 @@ struct Config {
   std::string outputFile;
   std::string pefFile; // also write the bare PEF container here
   std::string mapFile; // write where each csect went here
+  std::string debugFile; // write the symbols and the DWARF here, as XCOFF
   std::string entry = "main";
   std::string name;
   std::string creator = "????";
