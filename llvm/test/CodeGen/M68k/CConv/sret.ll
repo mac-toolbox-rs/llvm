@@ -24,6 +24,7 @@ declare void @sink(ptr)
 declare fastcc void @ext_fast(ptr sret(%struct.S), i32)
 declare void @ext_c(ptr sret(%struct.S), i32)
 declare void @ext_varargs(ptr sret(%struct.S), ...)
+declare void @ext_varargs_inreg(ptr inreg sret(%struct.S), ...)
 
 ;
 ; fastcc: the pointer is in A0, the callee pops nothing.
@@ -214,6 +215,8 @@ define i32 @c_varargs_caller(i32 %x) nounwind {
 
 ;
 ; C convention with 'inreg': the pointer is in D0, the callee pops nothing.
+; A variadic function takes it on the stack despite 'inreg' and pops it,
+; like any other struct-return pointer on the stack.
 ;
 
 define void @inreg_callee(ptr noalias inreg sret(%struct.S) %out, i32 %x) nounwind {
@@ -317,4 +320,156 @@ define i32 @rtd_caller(i32 %x) nounwind {
   call m68k_rtdcc void @rtd_callee(ptr sret(%struct.S) %s, i32 %x)
   %v = load i32, ptr %s
   ret i32 %v
+}
+
+; A variadic function with an 'inreg' pointer: it is on the stack, so the
+; callee pops it and the caller makes up for that.
+define void @inreg_varargs_callee(ptr noalias inreg sret(%struct.S) %out, ...) nounwind {
+; STACK-LABEL: inreg_varargs_callee:
+; STACK:       ; %bb.0:
+; STACK-NEXT:    move.l (4,%sp), %a0
+; STACK-NEXT:    move.l #7, (%a0)
+; STACK-NEXT:    move.l %a0, %d0
+; STACK-NEXT:    move.l (%sp), %a1
+; STACK-NEXT:    adda.l #4, %sp
+; STACK-NEXT:    move.l %a1, (%sp)
+; STACK-NEXT:    rts
+;
+; GCC-LABEL: inreg_varargs_callee:
+; GCC:       ; %bb.0:
+; GCC-NEXT:    move.l #7, (%a1)
+; GCC-NEXT:    move.l %a1, %d0
+; GCC-NEXT:    rts
+  store i32 7, ptr %out
+  ret void
+}
+
+define i32 @inreg_varargs_caller(i32 %x) nounwind {
+; STACK-LABEL: inreg_varargs_caller:
+; STACK:       ; %bb.0:
+; STACK-NEXT:    suba.l #20, %sp
+; STACK-NEXT:    move.l (24,%sp), %d0
+; STACK-NEXT:    move.l %d0, (4,%sp)
+; STACK-NEXT:    lea (8,%sp), %a0
+; STACK-NEXT:    move.l %a0, (%sp)
+; STACK-NEXT:    jsr ext_varargs_inreg
+; STACK-NEXT:    suba.l #4, %sp
+; STACK-NEXT:    move.l (8,%sp), %d0
+; STACK-NEXT:    adda.l #20, %sp
+; STACK-NEXT:    rts
+;
+; GCC-LABEL: inreg_varargs_caller:
+; GCC:       ; %bb.0:
+; GCC-NEXT:    suba.l #20, %sp
+; GCC-NEXT:    move.l (24,%sp), %d0
+; GCC-NEXT:    move.l %d0, (%sp)
+; GCC-NEXT:    lea (8,%sp), %a1
+; GCC-NEXT:    jsr ext_varargs_inreg
+; GCC-NEXT:    move.l (8,%sp), %d0
+; GCC-NEXT:    adda.l #20, %sp
+; GCC-NEXT:    rts
+  %s = alloca %struct.S
+  call void (ptr, ...) @ext_varargs_inreg(ptr inreg sret(%struct.S) %s, i32 %x)
+  %v = load i32, ptr %s
+  ret i32 %v
+}
+
+;
+; A return value too large for the registers is demoted to a hidden
+; struct-return pointer in front of the arguments. The callee must look for
+; it, and for the arguments after it, where the caller put them: with
+; fastcc, the pointer in A0 and then the arguments in D0 and A1 (the callee
+; once took the pointer from D0 and each argument from the register of the
+; next one), and nothing popped. With the C convention it is on the stack
+; and popped by the callee, as an explicit one is.
+;
+
+%struct.Big = type { i32, i32, i32, i32, i32 }
+
+define internal fastcc %struct.Big @fast_demoted_callee(i32 %x, ptr %p) noinline nounwind {
+; CHECK-LABEL: fast_demoted_callee:
+; CHECK:       ; %bb.0:
+; CHECK-NEXT:    move.l (%a1), (16,%a0)
+; CHECK-NEXT:    move.l %d0, (%a0)
+; CHECK-NEXT:    move.l %a0, %d0
+; CHECK-NEXT:    rts
+  %a = insertvalue %struct.Big poison, i32 %x, 0
+  %v = load i32, ptr %p
+  %b = insertvalue %struct.Big %a, i32 %v, 4
+  ret %struct.Big %b
+}
+
+define i32 @fast_demoted_caller(i32 %x, ptr %p) nounwind {
+; CHECK-LABEL: fast_demoted_caller:
+; CHECK:       ; %bb.0:
+; CHECK-NEXT:    suba.l #20, %sp
+; CHECK-NEXT:    lea (0,%sp), %a0
+; CHECK-NEXT:    move.l (24,%sp), %d0
+; CHECK-NEXT:    move.l (28,%sp), %a1
+; CHECK-NEXT:    jsr fast_demoted_callee
+; CHECK-NEXT:    move.l (16,%sp), %d0
+; CHECK-NEXT:    adda.l #20, %sp
+; CHECK-NEXT:    rts
+  %r = call fastcc %struct.Big @fast_demoted_callee(i32 %x, ptr %p)
+  %e = extractvalue %struct.Big %r, 4
+  ret i32 %e
+}
+
+define %struct.Big @c_demoted_callee(i32 %x, ptr %p) noinline nounwind {
+; STACK-LABEL: c_demoted_callee:
+; STACK:       ; %bb.0:
+; STACK-NEXT:    move.l (4,%sp), %a0
+; STACK-NEXT:    move.l (12,%sp), %a1
+; STACK-NEXT:    move.l (%a1), (16,%a0)
+; STACK-NEXT:    move.l (8,%sp), (%a0)
+; STACK-NEXT:    move.l %a0, %d0
+; STACK-NEXT:    move.l (%sp), %a1
+; STACK-NEXT:    adda.l #4, %sp
+; STACK-NEXT:    move.l %a1, (%sp)
+; STACK-NEXT:    rts
+;
+; GCC-LABEL: c_demoted_callee:
+; GCC:       ; %bb.0:
+; GCC-NEXT:    move.l (8,%sp), %a0
+; GCC-NEXT:    move.l (%a0), (16,%a1)
+; GCC-NEXT:    move.l (4,%sp), (%a1)
+; GCC-NEXT:    move.l %a1, %d0
+; GCC-NEXT:    rts
+  %a = insertvalue %struct.Big poison, i32 %x, 0
+  %v = load i32, ptr %p
+  %b = insertvalue %struct.Big %a, i32 %v, 4
+  ret %struct.Big %b
+}
+
+define i32 @c_demoted_caller(i32 %x, ptr %p) nounwind {
+; STACK-LABEL: c_demoted_caller:
+; STACK:       ; %bb.0:
+; STACK-NEXT:    suba.l #36, %sp
+; STACK-NEXT:    move.l (44,%sp), %d0
+; STACK-NEXT:    move.l %d0, (8,%sp)
+; STACK-NEXT:    move.l (40,%sp), %d0
+; STACK-NEXT:    move.l %d0, (4,%sp)
+; STACK-NEXT:    lea (16,%sp), %a0
+; STACK-NEXT:    move.l %a0, (%sp)
+; STACK-NEXT:    jsr c_demoted_callee
+; STACK-NEXT:    suba.l #4, %sp
+; STACK-NEXT:    move.l (32,%sp), %d0
+; STACK-NEXT:    adda.l #36, %sp
+; STACK-NEXT:    rts
+;
+; GCC-LABEL: c_demoted_caller:
+; GCC:       ; %bb.0:
+; GCC-NEXT:    suba.l #28, %sp
+; GCC-NEXT:    move.l (36,%sp), %d0
+; GCC-NEXT:    move.l %d0, (4,%sp)
+; GCC-NEXT:    move.l (32,%sp), %d0
+; GCC-NEXT:    move.l %d0, (%sp)
+; GCC-NEXT:    lea (8,%sp), %a1
+; GCC-NEXT:    jsr c_demoted_callee
+; GCC-NEXT:    move.l (24,%sp), %d0
+; GCC-NEXT:    adda.l #28, %sp
+; GCC-NEXT:    rts
+  %r = call %struct.Big @c_demoted_callee(i32 %x, ptr %p)
+  %e = extractvalue %struct.Big %r, 4
+  ret i32 %e
 }
