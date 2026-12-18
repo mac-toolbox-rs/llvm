@@ -33,6 +33,11 @@
 // code. --code writes the code resource alone (CODE 1, or the resource that
 // --code-resource names), for a tool that makes the Mac file itself.
 //
+// The Mac file holds no symbols and no debug information. --debug-file
+// writes them to a file of their own, for a debugger on another machine: an
+// ELF file with the image, a symbol for every name, and the objects' DWARF
+// sections linked to match.
+//
 //===----------------------------------------------------------------------===//
 
 #include "../PEF/MacFile.h"
@@ -79,6 +84,7 @@ struct Config {
   std::string outputFile; // the Mac file, in MacBinary form
   std::string codeFile;   // the code resource alone
   std::string mapFile;
+  std::string debugFile; // the symbols and the DWARF, as ELF
   std::string name;
   std::string creator = "????";
   std::string type = "APPL";
@@ -142,8 +148,17 @@ struct Sym {
   bool global() const { return bind != STB_LOCAL && !name.empty(); }
 };
 
+// A DWARF section of an object, for the debug file.
+struct DebugSection {
+  StringRef name;
+  ArrayRef<uint8_t> data;
+  std::vector<Reloc> relocs;
+};
+
 struct Obj {
   std::string path;
+  std::vector<DebugSection> debug;
+  std::vector<int> debugByIndex; // by section index; -1: not a DWARF section
   std::vector<Section *> byIndex; // by section index; null: not loaded
   std::vector<Section *> sections; // the loaded ones, in order
   std::vector<Sym> symbols;
@@ -298,6 +313,7 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
   Obj *o = make<Obj>();
   o->path = path.str();
   o->byIndex.resize(shdrs.size());
+  o->debugByIndex.assign(shdrs.size(), -1);
   const ELFT::Shdr *symtab = nullptr;
   for (size_t i = 0; i < shdrs.size(); ++i) {
     const ELFT::Shdr &h = shdrs[i];
@@ -313,6 +329,20 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
         for (size_t k = 4; k + 4 <= d.size(); k += 4)
           members.push_back(read32be(&d[k]));
         o->groups.push_back({h.sh_info, std::move(members)});
+      }
+      continue;
+    }
+    if (!ctx.arg.debugFile.empty() && !(h.sh_flags & SHF_ALLOC) &&
+        h.sh_type == SHT_PROGBITS && h.sh_size) {
+      auto nameOr = f.getSectionName(h);
+      if (!nameOr)
+        return fail(nameOr.takeError());
+      if (nameOr->starts_with(".debug_")) {
+        auto dOr = f.getSectionContents(h);
+        if (!dOr)
+          return fail(dOr.takeError());
+        o->debugByIndex[i] = o->debug.size();
+        o->debug.push_back({*nameOr, *dOr, {}});
       }
       continue;
     }
@@ -368,6 +398,18 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
   }
 
   for (const ELFT::Shdr &h : shdrs) {
+    if (h.sh_type == SHT_RELA && h.sh_info < o->debugByIndex.size() &&
+        o->debugByIndex[h.sh_info] >= 0) {
+      auto relasOr = f.relas(h);
+      if (!relasOr)
+        return fail(relasOr.takeError());
+      std::vector<Reloc> &out = o->debug[o->debugByIndex[h.sh_info]].relocs;
+      out.reserve(relasOr->size());
+      for (const ELFT::Rela &r : *relasOr)
+        out.push_back(
+            {r.r_offset, r.getSymbol(false), r.getType(false), r.r_addend});
+      continue;
+    }
     if (h.sh_type != SHT_RELA || h.sh_info >= o->byIndex.size() ||
         !o->byIndex[h.sh_info])
       continue;
@@ -405,6 +447,7 @@ private:
   bool setStack();
   bool checkMemory();
   void writeOutput();
+  std::vector<uint8_t> makeDebugFile();
 
   std::vector<std::string> inputs; // files and "-l" names, in order
   std::vector<Member> pool;        // the members of all archives, in order
@@ -412,6 +455,9 @@ private:
   std::vector<Section *> placed;
   std::vector<uint8_t> image;
   std::vector<uint32_t> fixups;
+  // Where the text, the read-only data, the data and the bss start in the
+  // image, and where the bss ends.
+  uint64_t kindStart[5] = {};
 };
 
 bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
@@ -477,6 +523,8 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
       c.codeFile = *v;
     } else if (auto v = value("--map")) {
       c.mapFile = *v;
+    } else if (auto v = value("--debug-file")) {
+      c.debugFile = *v;
     } else if (auto v = value("--size")) {
       if (StringRef(*v).getAsInteger(10, c.sizeKB) || c.sizeKB > 0x3fffff)
         error("bad memory partition size in " + a);
@@ -805,6 +853,7 @@ bool LinkerDriver::layout() {
   };
 
   for (Kind kind : {Kind::Text, Kind::Rodata, Kind::Data, Kind::Bss}) {
+    kindStart[(int)kind] = pos;
     if (kind == Kind::Data) {
       // The tables come first, each in one piece and by priority.
       for (int t = 1; t <= 3; ++t) {
@@ -892,6 +941,7 @@ bool LinkerDriver::layout() {
     return false;
   }
   ctx.setValue("__reloc_table", false, pos);
+  kindStart[4] = pos;
   image.assign(pos, 0);
   for (Section *s : placed)
     if (s->kind != Kind::Bss && s->size)
@@ -1106,6 +1156,250 @@ void writeFile(StringRef path, ArrayRef<uint8_t> bytes) {
     error("cannot write " + path + ": " + toString(std::move(e)));
 }
 
+// The address that the debug file gives the image's first byte. It is not 0
+// so that an address of 0 in the DWARF means "removed". A debugger moves the
+// sections to where the image was loaded.
+constexpr uint32_t debugBase = 0x10000000;
+
+// Make the debug file: an ELF file that holds
+//
+//   .text, .rodata, .data, .bss   the image, at debugBase
+//   .debug_*   the DWARF sections of every object that has a section in the
+//              image, one object's after another's, with their relocations
+//              applied
+//   .symtab    the local and the global names
+//
+// and one program header, a segment that is the whole image.
+//
+// An address in the DWARF of a section that was removed becomes 0, or 1 in
+// the range and location lists, where a pair of zeros ends a list.
+std::vector<uint8_t> LinkerDriver::makeDebugFile() {
+  struct Out {
+    StringRef name;
+    uint32_t type, flags, addr, size, align;
+    std::vector<uint8_t> body;
+    uint32_t link = 0, info = 0, entsize = 0;
+    uint32_t nameOff = 0, offset = 0;
+  };
+  std::vector<Out> secs(1); // the null section
+  static constexpr StringLiteral kindNames[] = {".text", ".rodata", ".data",
+                                                ".bss"};
+  for (int k = 0; k < 4; ++k) {
+    Out s{kindNames[k], k == 3 ? SHT_NOBITS : SHT_PROGBITS,
+          SHF_ALLOC | (k == 0 ? SHF_EXECINSTR : 0) | (k >= 2 ? SHF_WRITE : 0),
+          (uint32_t)(debugBase + kindStart[k]),
+          (uint32_t)(kindStart[k + 1] - kindStart[k]), k == 0 ? 2u : 4u, {}};
+    if (k != 3)
+      s.body.assign(image.begin() + kindStart[k],
+                    image.begin() + kindStart[k + 1]);
+    secs.push_back(std::move(s));
+  }
+  // The section of an address in the image.
+  auto sectionOf = [&](uint64_t addr) -> uint16_t {
+    for (int k = 3; k > 0; --k)
+      if (addr >= kindStart[k])
+        return k + 1;
+    return 1;
+  };
+
+  // Link the DWARF sections.
+  bool warned = false;
+  for (Obj *o : ctx.objs) {
+    if (o->debug.empty() ||
+        llvm::none_of(o->sections, [](Section *s) { return s->placed; }))
+      continue;
+    // Where each of the object's sections goes: the output section, and the
+    // offset in it.
+    std::vector<std::pair<size_t, uint32_t>> place;
+    for (const DebugSection &d : o->debug) {
+      size_t i = 5;
+      while (i < secs.size() && secs[i].name != d.name)
+        ++i;
+      if (i == secs.size())
+        secs.push_back({d.name, SHT_PROGBITS, 0, 0, 0, 1, {}});
+      place.push_back({i, (uint32_t)secs[i].body.size()});
+      secs[i].body.insert(secs[i].body.end(), d.data.begin(), d.data.end());
+    }
+    for (size_t di = 0; di < o->debug.size(); ++di) {
+      const DebugSection &d = o->debug[di];
+      std::vector<uint8_t> &body = secs[place[di].first].body;
+      uint32_t tombstone =
+          d.name == ".debug_ranges" || d.name == ".debug_loc" ? 1 : 0;
+      for (const Reloc &r : d.relocs) {
+        if (r.type == R_68K_NONE)
+          continue;
+        if (r.type != R_68K_32 || (uint64_t)r.off + 4 > d.data.size() ||
+            r.sym >= o->symbols.size()) {
+          if (!warned)
+            warn(o->path + ": " + d.name + "+0x" + utohexstr(r.off, true) +
+                 ": unsupported relocation in debug information");
+          warned = true;
+          continue;
+        }
+        uint8_t *p = &body[place[di].second + r.off];
+        const Sym &sym = o->symbols[r.sym];
+        std::optional<uint32_t> v;
+        if (sym.global()) {
+          if (Value *val = ctx.value(sym.name))
+            v = (val->rel ? debugBase : 0) + val->value + r.addend;
+        } else if (sym.shndx == SHN_ABS) {
+          v = sym.value + r.addend;
+        } else if (sym.shndx < o->debugByIndex.size() &&
+                   o->debugByIndex[sym.shndx] >= 0) {
+          // An offset in one of the object's own DWARF sections.
+          v = place[o->debugByIndex[sym.shndx]].second + sym.value + r.addend;
+        } else if (Section *t = o->section(sym.shndx); t && t->placed) {
+          v = debugBase + t->addr + sym.value + r.addend;
+        }
+        write32be(p, v.value_or(tombstone));
+      }
+    }
+  }
+
+  // The symbols: the local names of each object, then the global ones.
+  struct ESym {
+    StringRef name;
+    uint32_t value, size;
+    uint16_t shndx;
+  };
+  std::vector<ESym> locals, globals;
+  for (Obj *o : ctx.objs) {
+    for (const Sym &sym : o->symbols) {
+      if (sym.name.empty() || sym.global() || sym.name.starts_with(".L"))
+        continue;
+      Section *t = sym.shndx < SHN_LORESERVE ? o->section(sym.shndx) : nullptr;
+      if (!t || !t->placed)
+        continue;
+      uint64_t addr = (uint64_t)t->addr + sym.value;
+      locals.push_back(
+          {sym.name, (uint32_t)(debugBase + addr), sym.size, sectionOf(addr)});
+    }
+  }
+  for (const Value &v : ctx.values) {
+    const Def *d = ctx.def(v.name);
+    uint32_t size = d && d->sym ? d->sym->size : 0;
+    if (v.rel)
+      globals.push_back({v.name, (uint32_t)(debugBase + v.value), size,
+                         sectionOf(v.value)});
+    else
+      globals.push_back({v.name, (uint32_t)v.value, size, SHN_ABS});
+  }
+  std::string strtab(1, '\0');
+  std::vector<uint8_t> symtab(16 * (1 + locals.size() + globals.size()));
+  size_t n = 1;
+  for (const std::vector<ESym> *list : {&locals, &globals}) {
+    for (const ESym &e : *list) {
+      uint8_t *p = &symtab[16 * n++];
+      write32be(p, strtab.size());
+      strtab += e.name;
+      strtab.push_back('\0');
+      write32be(p + 4, e.value);
+      write32be(p + 8, e.size);
+      p[12] = (list == &locals ? STB_LOCAL : STB_GLOBAL) << 4 | STT_NOTYPE;
+      write16be(p + 14, e.shndx);
+    }
+  }
+  size_t symtabIdx = secs.size();
+  Out sym{".symtab", SHT_SYMTAB, 0, 0, 0, 4, std::move(symtab)};
+  sym.link = symtabIdx + 1;
+  sym.info = 1 + locals.size();
+  sym.entsize = 16;
+  secs.push_back(std::move(sym));
+  secs.push_back({".strtab", SHT_STRTAB, 0, 0, 0, 1,
+                  std::vector<uint8_t>(strtab.begin(), strtab.end())});
+  std::string shstr(1, '\0');
+  for (Out &s : secs) {
+    if (s.name.empty())
+      continue;
+    s.nameOff = shstr.size();
+    shstr += s.name;
+    shstr.push_back('\0');
+  }
+  uint32_t shstrOff = shstr.size();
+  shstr += ".shstrtab";
+  shstr.push_back('\0');
+  Out names{".shstrtab", SHT_STRTAB, 0, 0, 0, 1,
+            std::vector<uint8_t>(shstr.begin(), shstr.end())};
+  names.nameOff = shstrOff;
+  secs.push_back(std::move(names));
+
+  // Lay the file out: the header, one program header, the sections, the
+  // section headers. The image is one segment, in the file as in memory,
+  // so that a debugger that is told where the segment was loaded
+  // (gdb: "TextSeg=" in answer to qOffsets) moves all four sections.
+  uint64_t pos = 52 + 32;
+  uint64_t imageOff = pos;
+  for (size_t i = 1; i < secs.size(); ++i) {
+    Out &s = secs[i];
+    if (i <= 4) {
+      s.offset = imageOff + kindStart[i - 1];
+      if (s.type != SHT_NOBITS)
+        s.size = s.body.size();
+      pos = imageOff + kindStart[3];
+      continue;
+    }
+    pos = alignUp(pos, s.align);
+    s.offset = pos;
+    if (s.type != SHT_NOBITS) {
+      s.size = s.body.size();
+      pos += s.body.size();
+    }
+  }
+  uint64_t shoff = alignUp(pos, 4);
+  if (shoff + 40 * secs.size() > UINT32_MAX) {
+    error("the debug file would be larger than 4 GiB");
+    return {};
+  }
+  std::vector<uint8_t> out(shoff + 40 * secs.size());
+  uint8_t *p = out.data();
+  memcpy(p, "\x7f"
+            "ELF",
+         4);
+  p[4] = ELFCLASS32;
+  p[5] = ELFDATA2MSB;
+  p[6] = EV_CURRENT;
+  write16be(p + 16, ET_EXEC);
+  write16be(p + 18, EM_68K);
+  write32be(p + 20, EV_CURRENT);
+  write32be(p + 24, debugBase); // __start
+  write32be(p + 28, 52); // the program header
+  write32be(p + 32, shoff);
+  write16be(p + 40, 52);
+  write16be(p + 42, 32);
+  write16be(p + 44, 1);
+  uint8_t *ph = p + 52;
+  write32be(ph + 0, PT_LOAD);
+  write32be(ph + 4, imageOff);
+  write32be(ph + 8, debugBase);
+  write32be(ph + 12, debugBase);
+  write32be(ph + 16, kindStart[3]);
+  write32be(ph + 20, kindStart[4]);
+  write32be(ph + 24, PF_R | PF_W | PF_X);
+  write32be(ph + 28, 2);
+  write16be(p + 46, 40);
+  write16be(p + 48, secs.size());
+  write16be(p + 50, secs.size() - 1);
+  for (size_t i = 0; i < secs.size(); ++i) {
+    const Out &s = secs[i];
+    uint8_t *h = p + shoff + 40 * i;
+    if (s.type == SHT_NULL)
+      continue;
+    write32be(h + 0, s.nameOff);
+    write32be(h + 4, s.type);
+    write32be(h + 8, s.flags);
+    write32be(h + 12, s.addr);
+    write32be(h + 16, s.offset);
+    write32be(h + 20, s.size);
+    write32be(h + 24, s.link);
+    write32be(h + 28, s.info);
+    write32be(h + 32, s.align);
+    write32be(h + 36, s.entsize);
+    if (!s.body.empty())
+      memcpy(p + s.offset, s.body.data(), s.body.size());
+  }
+  return out;
+}
+
 void LinkerDriver::writeOutput() {
   const Config &c = ctx.arg;
   std::vector<pef::Resource> resources;
@@ -1158,6 +1452,12 @@ void LinkerDriver::writeOutput() {
               pef::makeMacBinary(name, pef::fourCC(c.type),
                                  pef::fourCC(c.creator), {},
                                  pef::makeResourceFork(resources)));
+  }
+  if (!c.debugFile.empty()) {
+    std::vector<uint8_t> debug = makeDebugFile();
+    if (errorCount())
+      return;
+    writeFile(c.debugFile, debug);
   }
   if (!c.mapFile.empty()) {
     std::error_code ec;
