@@ -1059,6 +1059,17 @@ SDValue M68kTargetLowering::LowerFormalArguments(
   // Assign locations to all of the incoming arguments.
   SmallVector<CCValAssign, 16> ArgLocs;
   SmallVector<Type *, 4> ArgTypes;
+  // A return value too large for the return registers is demoted to a
+  // hidden struct-return pointer in front of the IR arguments (Ins[0], with
+  // no IR argument of its own). The caller lists it among its argument types
+  // (LowerCall takes them from CLI.getArgs(), where it was inserted), so it
+  // must be listed here too: fastcc picks an address or a data register by
+  // the type of each argument (CC_M68k_Any_AssignToReg), and without it the
+  // callee would look for the pointer in D0 and for each argument in the
+  // register of the one after it.
+  if (!Ins.empty() && Ins[0].Flags.isSRet() && !Ins[0].isOrigArg())
+    ArgTypes.push_back(PointerType::get(
+        *DAG.getContext(), DAG.getDataLayout().getAllocaAddrSpace()));
   for (const Argument &Arg : MF.getFunction().args())
     ArgTypes.emplace_back(Arg.getType());
   M68kCCState CCInfo(ArgTypes, CCID, IsVarArg, MF, ArgLocs, *DAG.getContext());
