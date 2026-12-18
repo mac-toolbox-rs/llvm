@@ -200,9 +200,14 @@ void Writer::layout() {
     data.push_back(c);
   };
   classify(ctx.tables);
+  // The destructor table's last words follow it (Driver.cpp, makeTables).
+  llvm::DenseSet<InputCsect *> tail(ctx.finiTail.begin(), ctx.finiTail.end());
+  for (InputCsect *c : ctx.finiTail)
+    classify(c);
   for (ObjFile *f : xcoff::ctx.objects)
     for (InputCsect *c : f->csects)
-      classify(c);
+      if (!tail.count(c))
+        classify(c);
 
   uint32_t pos = 0;
   for (InputCsect *c : code) {

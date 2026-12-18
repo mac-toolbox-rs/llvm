@@ -482,6 +482,27 @@ void LinkerDriver::makeTables() {
       (list == &inits ? ctx.inits : ctx.finis).push_back(s);
   }
 
+  // A csect named .fini_array... is a destructor table entry written as
+  // data. GNU linker scripts put such sections last in the destructor table
+  // (KEEP (*(.fini_array*)) after the sorted ones), so that
+  // __libc_fini_array, which walks the table backwards, runs them first:
+  // picolibc's atexit list before the static destructors. They stay
+  // whenever their object is linked, right after the table, in the data
+  // section even when they are read-only (a const pointer is an XMC_RO
+  // csect in .text with -mxcoff-roptrs): only data can hold a pointer
+  // that the loader relocates.
+  uint32_t tail = 0;
+  for (ObjFile *f : xcoff::ctx.objects)
+    for (InputCsect *c : f->csects)
+      if (c->name.starts_with(".fini_array") && c->symType == XCOFF::XTY_SD &&
+          (c->smc == XCOFF::XMC_RW || c->smc == XCOFF::XMC_RO) &&
+          c->out != OutKind::Discard && c->size && c->size % 4 == 0) {
+        c->out = OutKind::Data;
+        c->alignLog2 = 2;
+        ctx.finiTail.push_back(c);
+        tail += c->size;
+      }
+
   InputCsect *c = ctx.tables;
   c->size = 4 * (ctx.inits.size() + ctx.finis.size());
   uint32_t ni = 4 * ctx.inits.size();
@@ -493,7 +514,7 @@ void LinkerDriver::makeTables() {
         name == "__fini_array_start")
       s->offset = ni;
     else if (name == "__fini_array_end")
-      s->offset = c->size;
+      s->offset = c->size + tail;
   }
 }
 
@@ -526,6 +547,8 @@ void LinkerDriver::markLive() {
     mark(s->csect);
   for (Symbol *s : ctx.finis)
     mark(s->csect);
+  for (InputCsect *c : ctx.finiTail)
+    mark(c);
   mark(symtabFind(ctx.arg.entry)->csect);
 
   while (!work.empty()) {

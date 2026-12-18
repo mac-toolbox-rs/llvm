@@ -227,6 +227,8 @@ Ctx ctx;
 
 uint64_t alignUp(uint64_t x, uint64_t a) { return (x + a - 1) & ~(a - 1); }
 
+int tableOf(StringRef name);
+
 std::optional<MemoryBufferRef> readFile(StringRef path) {
   auto mbOrErr = MemoryBuffer::getFile(path, /*IsText=*/false,
                                        /*RequiresNullTerminator=*/false);
@@ -363,7 +365,9 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
       s->kind = Kind::Text;
     else if (h.sh_type == SHT_NOBITS)
       s->kind = Kind::Bss;
-    else if (h.sh_flags & SHF_WRITE)
+    else if (h.sh_flags & SHF_WRITE || tableOf(s->name))
+      // (a table section is data even when it is read-only, as picolibc's
+      // .fini_array_onexit, a const pointer, is)
       s->kind = Kind::Data;
     else
       s->kind = Kind::Rodata;
@@ -810,20 +814,29 @@ void LinkerDriver::collectGarbage() {
 }
 
 // Which constructor or destructor table a section is part of: 0 none,
-// 1 .preinit_array, 2 .init_array, 3 .fini_array.
+// 1 .preinit_array, 2 .init_array, 3 .fini_array. A name that only begins
+// with the table's (picolibc's .fini_array_onexit) is part of it too.
 int tableOf(StringRef name) {
   int n = 0;
   for (StringRef t : {".preinit_array", ".init_array", ".fini_array"}) {
     ++n;
-    if (name == t || (name.starts_with(t) && name.substr(t.size(), 1) == "."))
+    if (name.starts_with(t))
       return n;
   }
   return 0;
 }
 
 // The priority of a table section, from the digits its name ends in
-// (.init_array.101), or 65536.
+// (.init_array.101), or 65536; after those (65537) a section whose name only
+// begins with the table's, such as picolibc's .fini_array_onexit (the
+// function that runs the atexit list). GNU linker scripts put those last
+// (KEEP (*(.fini_array*)) after the sorted ones), so that __libc_fini_array,
+// which walks the table backwards, runs the atexit functions before the
+// destructors.
 uint64_t priorityOf(StringRef name) {
+  for (StringRef t : {".preinit_array", ".init_array", ".fini_array"})
+    if (name.starts_with(t) && name != t && name.substr(t.size(), 1) != ".")
+      return 65537;
   StringRef tail = name.substr(name.rfind('.') + 1);
   uint64_t p;
   if (tail.empty() || !llvm::all_of(tail, isDigit) || tail.getAsInteger(10, p))

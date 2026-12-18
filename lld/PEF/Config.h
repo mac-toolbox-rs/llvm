@@ -77,6 +77,10 @@ struct Ctx {
   // the __sinit* functions, then those of the __sterm* functions.
   InputCsect *tables = nullptr;
   std::vector<Symbol *> inits, finis;
+  // Csects named .fini_array... (picolibc's .fini_array_onexit: a pointer to
+  // the descriptor of the function that runs the atexit list), placed right
+  // after the tables as the destructor table's last words.
+  std::vector<InputCsect *> finiTail;
 
   void reset() { *this = Ctx(); }
 };
