@@ -1,0 +1,180 @@
+## A csect named .fini_array... (picolibc's .fini_array_onexit: a pointer to
+## the descriptor of the static function that runs the atexit list) is the
+## last entry of the destructor table: it follows the __sterm entries of
+## every priority, whatever the order of the objects, __fini_array_end
+## counts it, and it is kept (with what it points to) although nothing
+## refers to it. __libc_fini_array walks the table backwards, so the atexit
+## functions run before the static destructors.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llc -filetype=obj -function-sections %t/onexit.ll -o %t/onexit.o
+# RUN: llc -filetype=obj -function-sections %t/main.ll -o %t/main.o
+# RUN: yaml2obj %t/ro.yaml -o %t/ro.o
+
+# RUN: pef-ld -o %t/a.bin --map %t/a.map --debug-file %t/a.xcoff \
+# RUN:   --imports %S/Inputs/imports.json %t/onexit.o %t/main.o
+# RUN: llvm-nm %t/a.xcoff > %t/a.nm
+# RUN: llvm-objdump -s -j .data %t/a.xcoff > %t/a.data
+# RUN: cat %t/a.map %t/a.nm %t/a.data | FileCheck %s --implicit-check-not=lonely
+
+## The table: the constructor, then the destructors by priority, then the
+## csect from onexit.o, although onexit.o comes first.
+# CHECK:      code {{[0-9a-f]+}} {{[0-9a-f]+}} .run_exitprocs {{.*}}onexit.o
+# CHECK:      data 00000000 0000000c __array_tables
+# CHECK-NEXT: data 0000000c 00000004 .fini_array_onexit {{.*}}onexit.o
+# CHECK-NEXT: data [[#%.8x,EXIT:]] 0000000c run_exitprocs {{.*}}onexit.o
+# CHECK-NEXT: data [[#%.8x,CTOR:]] 0000000c ctor {{.*}}main.o
+# CHECK-NEXT: data [[#%.8x,DTOR:]] 0000000c dtor {{.*}}main.o
+# CHECK-NEXT: data [[#%.8x,EARLY:]] 0000000c dtor_early {{.*}}main.o
+## __fini_array_end is after the csect.
+# CHECK-DAG:  20000004 D __fini_array_start
+# CHECK-DAG:  20000010 D __fini_array_end
+## The words of the table: the descriptors of ctor, dtor_early, dtor and
+## run_exitprocs.
+# CHECK:      Contents of section .data:
+# CHECK-NEXT: 20000000 [[#%.8x,CTOR]] [[#%.8x,EARLY]] [[#%.8x,DTOR]] [[#%.8x,EXIT]]
+
+## Without it the table ends after the destructors.
+# RUN: pef-ld -o %t/b.bin --debug-file %t/b.xcoff \
+# RUN:   --imports %S/Inputs/imports.json %t/main.o
+# RUN: llvm-nm %t/b.xcoff | FileCheck %s --check-prefix=NONE
+# NONE-DAG: 20000004 D __fini_array_start
+# NONE-DAG: 2000000c D __fini_array_end
+
+## A read-only one (an XMC_RO csect in .text, as a const pointer is with
+## -mxcoff-roptrs) goes to the data section all the same: only data can hold
+## a pointer that the loader relocates.
+# RUN: pef-ld -o %t/c.bin --map %t/c.map --debug-file %t/c.xcoff \
+# RUN:   --imports %S/Inputs/imports.json %t/ro.o %t/main.o
+# RUN: llvm-nm %t/c.xcoff > %t/c.nm
+# RUN: llvm-objdump -s -j .data %t/c.xcoff > %t/c.data
+# RUN: cat %t/c.map %t/c.nm %t/c.data | FileCheck %s --check-prefix=RO
+# RO:      code 00000000 00000004 .ro_run {{.*}}ro.o
+# RO:      data 00000000 0000000c __array_tables
+# RO-NEXT: data 0000000c 00000004 .fini_array_onexit {{.*}}ro.o
+# RO-NEXT: data 00000010 0000000c ro_run {{.*}}ro.o
+# RO-DAG:  20000010 D __fini_array_end
+# RO:      Contents of section .data:
+# RO-NEXT: 20000000 {{[0-9a-f]+}} {{[0-9a-f]+}} {{[0-9a-f]+}} 00000010
+# RO-NEXT: 20000010 00000000 {{[0-9a-f]+}} 00000000
+
+#--- onexit.ll
+target datalayout = "E-m:a-p:32:32-Fi32-i64:64-n32-f64:32:64"
+target triple = "powerpc-apple-macos9"
+
+;; As picolibc has it: static void (*const __call_exitprocs_ref)(void)
+;; __section(".fini_array_onexit") __used = __call_exitprocs;
+@__call_exitprocs_ref = internal constant ptr @run_exitprocs, section ".fini_array_onexit"
+@llvm.used = appending global [1 x ptr] [ptr @__call_exitprocs_ref], section "llvm.metadata"
+
+define internal void @run_exitprocs() noinline {
+  ret void
+}
+
+define void @lonely() {
+  ret void
+}
+
+#--- main.ll
+target datalayout = "E-m:a-p:32:32-Fi32-i64:64-n32-f64:32:64"
+target triple = "powerpc-apple-macos9"
+
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @ctor, ptr null }]
+@llvm.global_dtors = appending global [2 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @dtor, ptr null }, { i32, ptr, ptr } { i32 101, ptr @dtor_early, ptr null }]
+
+@__fini_array_start = external global [0 x ptr]
+@__fini_array_end = external global [0 x ptr]
+
+define void @ctor() {
+  ret void
+}
+
+define void @dtor() {
+  ret void
+}
+
+define void @dtor_early() {
+  ret void
+}
+
+define i32 @main() {
+  %s = ptrtoint ptr @__fini_array_start to i32
+  %e = ptrtoint ptr @__fini_array_end to i32
+  %n = sub i32 %e, %s
+  ret i32 %n
+}
+
+#--- ro.yaml
+## .ro_run, its descriptor ro_run and a read-only .fini_array_onexit that
+## points to the descriptor, in .text.
+--- !XCOFF
+FileHeader:
+  MagicNumber: 0x1DF
+Sections:
+  - Name:    .text
+    Address: 0x0
+    Flags:   [ STYP_TEXT ]
+    SectionData: '4E80002000000008'
+    Relocations:
+      - Address: 0x4
+        Symbol:  4
+        Info:    0x1F
+        Type:    0x0
+  - Name:    .data
+    Address: 0x8
+    Flags:   [ STYP_DATA ]
+    SectionData: '000000000000001400000000'
+    Relocations:
+      - Address: 0x8
+        Symbol:  0
+        Info:    0x1F
+        Type:    0x0
+      - Address: 0xC
+        Symbol:  6
+        Info:    0x1F
+        Type:    0x0
+Symbols:
+  - Name:         .ro_run
+    Value:        0x0
+    Section:      .text
+    StorageClass: C_EXT
+    NumberOfAuxEntries: 1
+    AuxEntries:
+      - Type:                AUX_CSECT
+        SymbolType:          XTY_SD
+        SymbolAlignment:     2
+        StorageMappingClass: XMC_PR
+        SectionOrLength:     4
+  - Name:         .fini_array_onexit
+    Value:        0x4
+    Section:      .text
+    StorageClass: C_HIDEXT
+    NumberOfAuxEntries: 1
+    AuxEntries:
+      - Type:                AUX_CSECT
+        SymbolType:          XTY_SD
+        SymbolAlignment:     2
+        StorageMappingClass: XMC_RO
+        SectionOrLength:     4
+  - Name:         ro_run
+    Value:        0x8
+    Section:      .data
+    StorageClass: C_EXT
+    NumberOfAuxEntries: 1
+    AuxEntries:
+      - Type:                AUX_CSECT
+        SymbolType:          XTY_SD
+        SymbolAlignment:     2
+        StorageMappingClass: XMC_DS
+        SectionOrLength:     12
+  - Name:         TOC
+    Value:        0x14
+    Section:      .data
+    StorageClass: C_HIDEXT
+    NumberOfAuxEntries: 1
+    AuxEntries:
+      - Type:                AUX_CSECT
+        SymbolType:          XTY_SD
+        SymbolAlignment:     2
+        StorageMappingClass: XMC_TC0
+        SectionOrLength:     0
