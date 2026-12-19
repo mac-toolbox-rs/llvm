@@ -78,6 +78,30 @@ M68kRegisterInfo::getCallPreservedMask(const MachineFunction &MF,
   return CSR_STD_RegMask;
 }
 
+// Keep only the data registers of RC when Idx is the low word.
+static const TargetRegisterClass *
+lowWordInDataRegs(const TargetRegisterInfo &TRI, const TargetRegisterClass *RC,
+                  unsigned Idx) {
+  if (!RC || Idx != M68k::MxSubRegIndex16Lo)
+    return RC;
+  return TRI.getCommonSubClass(RC, &M68k::DR32RegClass);
+}
+
+const TargetRegisterClass *
+M68kRegisterInfo::getSubClassWithSubReg(const TargetRegisterClass *RC,
+                                        unsigned Idx) const {
+  return lowWordInDataRegs(
+      *this, M68kGenRegisterInfo::getSubClassWithSubReg(RC, Idx), Idx);
+}
+
+const TargetRegisterClass *
+M68kRegisterInfo::getMatchingSuperRegClass(const TargetRegisterClass *A,
+                                           const TargetRegisterClass *B,
+                                           unsigned Idx) const {
+  return lowWordInDataRegs(
+      *this, M68kGenRegisterInfo::getMatchingSuperRegClass(A, B, Idx), Idx);
+}
+
 const TargetRegisterClass *
 M68kRegisterInfo::getRegsForTailCall(const MachineFunction &MF) const {
   return &M68k::XR32_TCRegClass;

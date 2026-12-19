@@ -96,6 +96,18 @@ public:
 
   Register getFrameRegister(const MachineFunction &MF) const override;
 
+  /// A word written to an address register (movea.w) is sign-extended to
+  /// all 32 bits, so an address register cannot hold a value whose low word
+  /// is written on its own (INSERT_SUBREG, a COPY into the low word). Only
+  /// data registers support the MxSubRegIndex16Lo sub-register.
+  const TargetRegisterClass *
+  getSubClassWithSubReg(const TargetRegisterClass *RC,
+                        unsigned Idx) const override;
+  const TargetRegisterClass *
+  getMatchingSuperRegClass(const TargetRegisterClass *A,
+                           const TargetRegisterClass *B,
+                           unsigned Idx) const override;
+
   const TargetRegisterClass *
   getCrossCopyRegClass(const TargetRegisterClass *RC) const override {
     if (RC == &M68k::CCRCRegClass)
