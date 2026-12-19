@@ -1,0 +1,209 @@
+# RUN: llc -mtriple=m68k -mcpu=M68000 -run-pass=post-ra-pseudos -verify-machineinstrs %s -o - | FileCheck %s
+# RUN: llc -mtriple=m68k -mcpu=M68000 -start-before=post-ra-pseudos -verify-machineinstrs %s -o /dev/null
+
+# On the 68000, a word copy made while CCR is live goes through the stack with
+# MOVEM, which leaves the condition codes alone. The copy keeps the high word of
+# the destination, for which it reads the destination too. But when nothing
+# defined that high word, the destination must not be read: the machine verifier
+# reports the use of an undefined register, if its low word is not defined
+# either.
+
+---
+name: high_word_defined
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $wd0, $d1, $ccr
+
+    ; CHECK-LABEL: name: high_word_defined
+    ; CHECK:      $sp = LEA32p -4, $sp
+    ; CHECK-NEXT: MOVM32pm 0, $sp, 2, implicit $d1
+    ; CHECK-NEXT: MOVM16pm 2, $sp, 1, implicit killed $wd0
+    ; CHECK-NEXT: MOVM32mp 2, 0, $sp, implicit-def $d1
+    ; CHECK-NEXT: $sp = LEA32p 4, $sp
+    ; CHECK-NEXT: Beq8 %bb.2, implicit killed $ccr
+    $wd1 = COPY killed $wd0
+    Beq8 %bb.2, implicit killed $ccr
+  bb.1:
+    liveins: $d1
+    $d0 = COPY killed $d1
+  bb.2:
+    RTS
+...
+---
+name: high_word_defined_low_word_killed
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $wd0, $d1, $wd2
+
+    CMP16dr killed $wd2, killed $wd1, implicit-def $ccr
+    ; CHECK-LABEL: name: high_word_defined_low_word_killed
+    ; CHECK:      $sp = LEA32p -4, $sp
+    ; CHECK-NEXT: MOVM32pm 0, $sp, 2, implicit $d1
+    ; CHECK-NEXT: MOVM16pm 2, $sp, 1, implicit killed $wd0
+    ; CHECK-NEXT: MOVM32mp 2, 0, $sp, implicit-def $d1
+    ; CHECK-NEXT: $sp = LEA32p 4, $sp
+    ; CHECK-NEXT: Beq8 %bb.2, implicit killed $ccr
+    $wd1 = COPY killed $wd0
+    Beq8 %bb.2, implicit killed $ccr
+  bb.1:
+    liveins: $d1
+    $d0 = COPY killed $d1
+  bb.2:
+    RTS
+...
+---
+name: not_defined
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $wd0, $ccr
+
+    ; CHECK-LABEL: name: not_defined
+    ; CHECK:      $sp = LEA32p -4, $sp
+    ; CHECK-NEXT: MOVM32pm 0, $sp, 1, implicit killed $d0
+    ; CHECK-NEXT: MOVM32mp 2, 0, $sp, implicit-def $d1
+    ; CHECK-NEXT: $sp = LEA32p 4, $sp
+    ; CHECK-NEXT: Beq8 %bb.2, implicit killed $ccr
+    $wd1 = COPY killed $wd0
+    Beq8 %bb.2, implicit killed $ccr
+  bb.1:
+    liveins: $wd1
+    $wd0 = COPY killed $wd1
+  bb.2:
+    RTS
+...
+---
+name: killed_before
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $wd0, $d1, $d2
+
+    CMP32dr killed $d2, killed $d1, implicit-def $ccr
+    ; CHECK-LABEL: name: killed_before
+    ; CHECK:      $sp = LEA32p -4, $sp
+    ; CHECK-NEXT: MOVM32pm 0, $sp, 1, implicit killed $d0
+    ; CHECK-NEXT: MOVM32mp 2, 0, $sp, implicit-def $d1
+    ; CHECK-NEXT: $sp = LEA32p 4, $sp
+    ; CHECK-NEXT: Beq8 %bb.2, implicit killed $ccr
+    $wd1 = COPY killed $wd0
+    Beq8 %bb.2, implicit killed $ccr
+  bb.1:
+    liveins: $wd1
+    $wd0 = COPY killed $wd1
+  bb.2:
+    RTS
+...
+---
+name: only_low_word_defined
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $wd0, $wd1, $wd2
+
+    CMP16dr killed $wd2, killed $wd1, implicit-def $ccr
+    ; CHECK-LABEL: name: only_low_word_defined
+    ; CHECK:      $sp = LEA32p -4, $sp
+    ; CHECK-NEXT: MOVM32pm 0, $sp, 1, implicit killed $d0
+    ; CHECK-NEXT: MOVM32mp 2, 0, $sp, implicit-def $d1
+    ; CHECK-NEXT: $sp = LEA32p 4, $sp
+    ; CHECK-NEXT: Beq8 %bb.2, implicit killed $ccr
+    $wd1 = COPY killed $wd0
+    Beq8 %bb.2, implicit killed $ccr
+  bb.1:
+    liveins: $wd1
+    $wd0 = COPY killed $wd1
+  bb.2:
+    RTS
+...
+# The copy reads the whole destination after the last use of its low word, so
+# that use no longer kills it. This matters when only the low word is really
+# defined: the definitions of $d0 below become moves to $wd0 later.
+---
+name: any_extend
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $wd3, $wd4
+
+    ; CHECK-LABEL: name: any_extend
+    ; CHECK:      $d0 = MOVXr32r16 $wd3, implicit-def dead $ccr
+    ; CHECK-NEXT: CMP16di 0, $wd0, implicit-def $ccr
+    ; CHECK-NEXT: $sp = LEA32p -4, $sp
+    ; CHECK-NEXT: MOVM32pm 0, $sp, 1, implicit $d0
+    ; CHECK-NEXT: MOVM16pm 2, $sp, 16, implicit $wd4
+    ; CHECK-NEXT: MOVM32mp 1, 0, $sp, implicit-def $d0
+    ; CHECK-NEXT: $sp = LEA32p 4, $sp
+    ; CHECK-NEXT: Beq8 %bb.2, implicit killed $ccr
+    $d0 = MOVXr32r16 $wd3, implicit-def dead $ccr
+    CMP16di 0, killed $wd0, implicit-def $ccr
+    $wd0 = COPY $wd4
+    Beq8 %bb.2, implicit killed $ccr
+  bb.1:
+    liveins: $wd0
+    $wd1 = COPY killed $wd0
+  bb.2:
+    RTS
+...
+---
+name: any_extend_in_place
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $wd0, $wd4
+
+    ; CHECK-LABEL: name: any_extend_in_place
+    ; CHECK:      $d0 = MOVXr32r16 killed $wd0, implicit-def dead $ccr
+    ; CHECK-NEXT: CMP16di 0, $wd0, implicit-def $ccr
+    ; CHECK-NEXT: $sp = LEA32p -4, $sp
+    ; CHECK-NEXT: MOVM32pm 0, $sp, 1, implicit $d0
+    ; CHECK-NEXT: MOVM16pm 2, $sp, 16, implicit $wd4
+    ; CHECK-NEXT: MOVM32mp 1, 0, $sp, implicit-def $d0
+    ; CHECK-NEXT: $sp = LEA32p 4, $sp
+    ; CHECK-NEXT: Beq8 %bb.2, implicit killed $ccr
+    $d0 = MOVXr32r16 killed $wd0, implicit-def dead $ccr
+    CMP16di 0, killed $wd0, implicit-def $ccr
+    $wd0 = COPY $wd4
+    Beq8 %bb.2, implicit killed $ccr
+  bb.1:
+    liveins: $wd0
+    $wd1 = COPY killed $wd0
+  bb.2:
+    RTS
+...
+---
+name: any_extend_load
+tracksRegLiveness: true
+body: |
+  bb.0:
+    successors: %bb.1, %bb.2
+    liveins: $a0, $wd4
+
+    ; CHECK-LABEL: name: any_extend_load
+    ; CHECK:      $d0 = MOVXr32j16 $a0, implicit-def dead $ccr
+    ; CHECK-NEXT: CMP16di 0, $wd0, implicit-def $ccr
+    ; CHECK-NEXT: $sp = LEA32p -4, $sp
+    ; CHECK-NEXT: MOVM32pm 0, $sp, 1, implicit $d0
+    ; CHECK-NEXT: MOVM16pm 2, $sp, 16, implicit $wd4
+    ; CHECK-NEXT: MOVM32mp 1, 0, $sp, implicit-def $d0
+    ; CHECK-NEXT: $sp = LEA32p 4, $sp
+    ; CHECK-NEXT: Beq8 %bb.2, implicit killed $ccr
+    $d0 = MOVXr32j16 $a0, implicit-def dead $ccr
+    CMP16di 0, killed $wd0, implicit-def $ccr
+    $wd0 = COPY $wd4
+    Beq8 %bb.2, implicit killed $ccr
+  bb.1:
+    liveins: $wd0
+    $wd1 = COPY killed $wd0
+  bb.2:
+    RTS
+...

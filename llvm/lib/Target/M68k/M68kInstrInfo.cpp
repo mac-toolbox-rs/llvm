@@ -699,6 +699,67 @@ bool M68kInstrInfo::isPCRelRegisterOperandLegal(const MachineInstr &MI,
   return false;
 }
 
+/// Returns true if all of \p Reg, a 32-bit register, may hold a value just
+/// before \p MI. If not, its high word is undefined there: nothing wrote it, or
+/// the last reader of the register killed it. A write or a kill of the low word
+/// alone says nothing about the high word.
+static bool isFullRegDefinedBefore(const MachineBasicBlock &MBB,
+                                   MachineBasicBlock::const_iterator MI,
+                                   MCRegister Reg,
+                                   const TargetRegisterInfo &TRI) {
+  while (MI != MBB.begin()) {
+    --MI;
+    if (MI->isDebugInstr())
+      continue;
+    bool Ends = false;
+    for (const MachineOperand &MO : MI->operands()) {
+      if (MO.isRegMask()) {
+        Ends |= MO.clobbersPhysReg(Reg);
+        continue;
+      }
+      if (!MO.isReg() || !MO.getReg().isPhysical() ||
+          !TRI.isSuperRegisterEq(Reg, MO.getReg()))
+        continue;
+      // A value that this instruction defines is there after it, whatever it
+      // also reads or clobbers.
+      if (MO.isDef() && !MO.isDead())
+        return true;
+      Ends |= MO.isDef() || MO.isKill();
+    }
+    if (Ends)
+      return false;
+  }
+  return any_of(MBB.liveins(), [&](const auto &LiveIn) {
+    return TRI.isSuperRegisterEq(Reg, LiveIn.PhysReg);
+  });
+}
+
+/// Makes the value of all of \p Reg, a 32-bit register, last until \p MI, for a
+/// new reader there: clears the flags that say that its low part is killed or
+/// dead before.
+static void extendFullRegUntil(MachineBasicBlock &MBB,
+                               MachineBasicBlock::iterator MI, MCRegister Reg,
+                               const TargetRegisterInfo &TRI) {
+  while (MI != MBB.begin()) {
+    --MI;
+    // The instruction that defines the value.
+    if (any_of(MI->all_defs(), [&](const MachineOperand &MO) {
+          return MO.getReg().isPhysical() &&
+                 TRI.isSuperRegisterEq(Reg, MO.getReg());
+        }))
+      return;
+    for (MachineOperand &MO : MI->operands()) {
+      if (!MO.isReg() || !MO.getReg().isPhysical() ||
+          !TRI.isSubRegister(Reg, MO.getReg()))
+        continue;
+      if (MO.isDef())
+        MO.setIsDead(false);
+      else
+        MO.setIsKill(false);
+    }
+  }
+}
+
 void M68kInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
                                 MachineBasicBlock::iterator MI,
                                 const DebugLoc &DL, Register DstReg,
@@ -832,11 +893,33 @@ void M68kInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     Register SP = RI.getStackRegister();
     M68k::addRegIndirectWithDisp(BuildMI(MBB, MI, DL, get(M68k::LEA32p), SP),
                                  SP, false, -4);
-    BuildMI(MBB, MI, DL, get(M68k::MOVM32pm))
-        .addImm(0)
-        .addReg(SP)
-        .addImm(1 << RI.getSpillRegisterOrder(SrcFull))
-        .addReg(SrcFull, RegState::Implicit | getKillRegState(KillSrc));
+    if (Opc == M68k::MOV16rr && M68k::DR16RegClass.contains(DstReg) &&
+        isFullRegDefinedBefore(MBB, MI, DstFull, RI)) {
+      // A word copy into a data register keeps the register's high word, as
+      // MOVE.W does: the high word can be live, as when the copy is the
+      // low-word half of an INSERT_SUBREG. So put the whole destination on
+      // the stack, the source's low word over its low word, and read it
+      // back. (MOVEM.W into a register would sign-extend.) Copies of a byte
+      // are not partial writes into a live register here: no pattern
+      // inserts a byte into a wider value.
+      extendFullRegUntil(MBB, MI, DstFull, RI);
+      BuildMI(MBB, MI, DL, get(M68k::MOVM32pm))
+          .addImm(0)
+          .addReg(SP)
+          .addImm(1 << RI.getSpillRegisterOrder(DstFull))
+          .addReg(DstFull, RegState::Implicit);
+      BuildMI(MBB, MI, DL, get(M68k::MOVM16pm))
+          .addImm(2)
+          .addReg(SP)
+          .addImm(1 << RI.getSpillRegisterOrder(SrcFull))
+          .addReg(SrcReg, RegState::Implicit | getKillRegState(KillSrc));
+    } else {
+      BuildMI(MBB, MI, DL, get(M68k::MOVM32pm))
+          .addImm(0)
+          .addReg(SP)
+          .addImm(1 << RI.getSpillRegisterOrder(SrcFull))
+          .addReg(SrcFull, RegState::Implicit | getKillRegState(KillSrc));
+    }
     BuildMI(MBB, MI, DL, get(M68k::MOVM32mp))
         .addImm(1 << RI.getSpillRegisterOrder(DstFull))
         .addImm(0)
