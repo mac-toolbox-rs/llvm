@@ -822,6 +822,8 @@ void MergeFunctions::writeThunk(Function *F, Function *G) {
     if (GEntryCount)
       NewG->setEntryCount(*GEntryCount);
     NewG->takeName(G);
+    // NewG replaces G under G's name, so it also keeps G's GUID.
+    copyMetadataIfPresent(G, NewG, "guid");
     // Ensure CFI type metadata is propagated to the new function.
     copyMetadataIfPresent(G, NewG, "type");
     copyMetadataIfPresent(G, NewG, "kcfi_type");
@@ -1126,6 +1128,15 @@ void MergeFunctions::mergeTwoFunctions(Function *F, Function *G) {
                                       F->getAddressSpace(), "", F->getParent());
     NewF->copyAttributesFrom(F);
     NewF->takeName(F);
+    // NewF takes F's name, and with it F's GUID. F becomes a private function
+    // without a name: it must not keep a GUID that now belongs to NewF (or to
+    // the alias or thunk that replaces NewF), or a module summary built later
+    // has two values with one GUID. F gets its own GUID once it has a name
+    // (NameAnonGlobalPass, then AssignGUIDPass).
+    if (MDNode *GUID = F->getMetadata(LLVMContext::MD_guid)) {
+      NewF->setMetadata(LLVMContext::MD_guid, GUID);
+      F->eraseMetadata(LLVMContext::MD_guid);
+    }
     NewF->setComdat(F->getComdat());
     F->setComdat(nullptr);
     // Ensure CFI type metadata is propagated to the new function.
