@@ -180,10 +180,15 @@ MemoryPlan resolveMemoryPlan(MemCpu cpu, ArrayRef<uint8_t> config,
     flags |= it->second;
   }
 
+  // An option, a variable or the structure that gives a field its "the
+  // default" value (0 for the sizes, 0xffff for the counts) gets the
+  // default: the C library reads a size of 0 as the default too (pool.c,
+  // __mac_mem_plan), so the partition must be computed with it, not with 0.
   auto pick = [&](Field f, uint64_t def, uint64_t autoValue = 0) {
-    if (got[f])
-      return *got[f];
-    return cfg[f] == autoValue ? def : cfg[f];
+    uint64_t v = got[f] ? *got[f] : cfg[f];
+    if (v == autoValue && (!got[f] || autoValue == 0))
+      return def;
+    return v;
   };
   auto tooLarge = [&](StringRef opt, uint64_t bytes) {
     m.error = (opt + " " + Twine(bytes / KiB) + ": too large").str();
@@ -309,8 +314,16 @@ bool applyMemoryPlan(MemCpu cpu, MutableArrayRef<uint8_t> config,
                      const MemoryOptions &options, uint64_t imageBytes,
                      uint32_t stack, bool hasThreads, bool sizeGiven,
                      uint32_t &sizeKB, std::optional<uint32_t> &minSizeKB) {
-  if (config.size() < memoryConfigSize || read32be(config.data()) != magic) {
+  if (config.size() < 4 || read32be(config.data()) != magic) {
     error(memoryConfigName + " does not start with its magic number");
+    return false;
+  }
+  // The linker writes all of it back: a smaller object (an older or
+  // hand-written definition) would have the bytes after it overwritten.
+  if (config.size() < memoryConfigSize) {
+    error(memoryConfigName + " is " + Twine(config.size()) +
+          " bytes; the C library's structure (macmem.h) is " +
+          Twine(memoryConfigSize));
     return false;
   }
   MemoryPlan m = resolveMemoryPlan(

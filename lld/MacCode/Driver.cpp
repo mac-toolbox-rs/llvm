@@ -1157,6 +1157,9 @@ bool LinkerDriver::setMemoryPlan() {
   MutableArrayRef<uint8_t> config;
   if (v->value >= 0 && (uint64_t)v->value <= image.size())
     config = MutableArrayRef<uint8_t>(image).drop_front(v->value);
+  // The object's own size (st_size), when the object file gives one.
+  if (Def *d = ctx.def(pef::memoryConfigName); d && d->sym && d->sym->size)
+    config = config.take_front(d->sym->size);
   return pef::applyMemoryPlan(pef::MemCpu::M68k, config, c.memory, image.size(),
                               c.stack, ctx.value("pthread_create") != nullptr,
                               c.sizeGiven, c.sizeKB, c.minSizeKB);

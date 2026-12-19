@@ -8,6 +8,9 @@
 # RUN: llc -filetype=obj und.ll -o und.o
 # RUN: llc -filetype=obj ro.ll -o ro.o
 # RUN: llc -filetype=obj none.ll -o none.o
+# RUN: llc -filetype=obj -data-sections=false und.ll -o und-nds.o
+# RUN: llc -filetype=obj short.ll -o short.o
+# RUN: llc -filetype=obj -data-sections=false short.ll -o short-nds.o
 
 ## Undeclared, with threads: the defaults, threads and proxies counted but
 ## not pre-made (no MEMC_THREADS_SET), the stale linker flags and the
@@ -70,6 +73,34 @@
 # SMALLSIZE: SIZE -1: flags 18c0 size 160 min 160
 # PROG: pef-ld: note: the program's own SIZE resource asks for 900 KiB, below the 1728 KiB its memory plan needs
 # PROGSIZE: MEMC flags c000 pool 4194304 pool_min 1048576 {{.*}} size 1024 min 900
+
+## A size of 0 means the default, to the C library (pool.c) and so to the
+## linker, which computes the partition with the default pool, Toolbox heap
+## and thread stack, not with 0. A count of 0 is 0.
+# RUN: env SOURCE_DATE_EPOCH=0 pef-ld -o zero.bin --name zero und.o \
+# RUN:   --pool 0 --toolbox 0 --thread-stack 0 --threads 2
+# RUN: %python %S/Inputs/meminfo.py zero.bin | FileCheck %s --check-prefix=ZERO
+# RUN: env SOURCE_DATE_EPOCH=0 MAC_POOL=0 MAC_TOOLBOX=0 MAC_THREAD_STACK=0 \
+# RUN:   MAC_THREADS=2 pef-ld -o zeroenv.bin --name zero und.o
+# RUN: cmp zero.bin zeroenv.bin
+# RUN: pef-ld -o two.bin und.o --threads 2
+# RUN: %python %S/Inputs/meminfo.py two.bin | FileCheck %s --check-prefix=ZERO
+# ZERO:      SIZE -1: flags 18c0 size 1072 min 688
+# ZERO-NEXT: MEMC flags c020 pool 524288 pool_min 131072 toolbox 131072 threads 2 proxies 2 thread_stack 65536 overflow_max 0 size 1072 min 688
+# RUN: pef-ld -o nothreads.bin und.o --threads 0
+# RUN: %python %S/Inputs/meminfo.py nothreads.bin | FileCheck %s --check-prefix=NOTHREADS
+# NOTHREADS: MEMC flags c020 {{.*}} threads 0 proxies 0
+
+## Without -data-sections the structure is a label in a csect that holds
+## the other data too: the same result.
+# RUN: pef-ld -o und-nds.bin und-nds.o
+# RUN: %python %S/Inputs/meminfo.py und-nds.bin | FileCheck %s --check-prefix=UND
+
+## A smaller structure (an older or hand-written definition) is refused:
+## writing the plan back would change the data after it.
+# RUN: not pef-ld -o e.bin short.o 2>&1 | FileCheck %s --check-prefix=SHORT
+# RUN: not pef-ld -o e.bin short-nds.o 2>&1 | FileCheck %s --check-prefix=SHORT
+# SHORT: error: __mac_memory_config is 32 bytes; the C library's structure (macmem.h) is 48
 
 ## Without the structure the options and the environment change nothing.
 # RUN: env SOURCE_DATE_EPOCH=0 pef-ld -o none1.bin --name none none.o
@@ -146,4 +177,18 @@ target triple = "powerpc-apple-macos9"
 define i32 @main() {
   %a = load volatile i32, ptr @__mac_stack_config
   ret i32 %a
+}
+
+#--- short.ll
+target triple = "powerpc-apple-macos9"
+
+;; 32 bytes, then other data.
+@__mac_memory_config = global [8 x i32] [i32 1296387395, i32 65536, i32 0, i32 0, i32 0, i32 -1, i32 0, i32 0]
+@neighbour = global [4 x i32] [i32 -1431655766, i32 -1145324613, i32 -858993460, i32 -572662307]
+
+define i32 @main() {
+  %a = load volatile i32, ptr @__mac_memory_config
+  %b = load volatile i32, ptr @neighbour
+  %c = add i32 %a, %b
+  ret i32 %c
 }

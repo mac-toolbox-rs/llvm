@@ -8,6 +8,7 @@
 ; RUN: rm -rf %t && split-file %s %t && cd %t
 ; RUN: llc -filetype=obj und.ll -o und.o
 ; RUN: llc -filetype=obj none.ll -o none.o
+; RUN: llc -filetype=obj short.ll -o short.o
 
 ;; Undeclared, with threads: the 68k defaults (2 threads, no proxies), the
 ;; stale linker flags and the reserved words cleared, at least 1024 KiB.
@@ -52,6 +53,22 @@
 ; RUN: code-ld --code res.code --code-resource INIT,5 und.o --pool 300
 ; RUN: od -A n -t x1 -v res.code | tr -d '\n' | FileCheck %s --check-prefix=RES
 ; RES: 4d 45 4d 43 00 01 80 60 00 00 00 00 00 00 00 00 00 00 00 00 ff ff ff ff 00 00 00 00 00 00 00 00 00 00 00 01 00 00 00 02 00 00 00 03 00 00 00 04
+
+;; A size of 0 means the default, to the C library (pool.c) and so to the
+;; linker, which computes the partition with the default pool, Toolbox heap
+;; and thread stack, not with 0.
+; RUN: env SOURCE_DATE_EPOCH=0 code-ld -o zero.bin --name zero und.o \
+; RUN:   --pool 0 --toolbox 0 --thread-stack 0 --threads 2
+; RUN: env SOURCE_DATE_EPOCH=0 MAC_POOL=0 MAC_TOOLBOX=0 MAC_THREAD_STACK=0 \
+; RUN:   code-ld -o zeroenv.bin --name zero und.o --threads 2
+; RUN: cmp zero.bin zeroenv.bin
+; RUN: %python %S/../PEF/Inputs/meminfo.py zero.bin | FileCheck %s --check-prefix=ZERO
+; ZERO: MEMC flags c020 pool 196608 pool_min 65536 toolbox 65536 threads 2 proxies 0 thread_stack 65536
+
+;; A smaller structure (st_size 32, an older or hand-written definition) is
+;; refused: writing the plan back would change the data after it.
+; RUN: not code-ld -o e.bin short.o 2>&1 | FileCheck %s --check-prefix=SHORT
+; SHORT: error: __mac_memory_config is 32 bytes; the C library's structure (macmem.h) is 48
 
 ;; Without the structure the options and the environment change nothing.
 ; RUN: env SOURCE_DATE_EPOCH=0 code-ld -o none1.bin --name none none.o
@@ -103,4 +120,23 @@ define void @__start() {
 define i32 @main() {
   %a = load volatile i32, ptr @__mac_stack_config
   ret i32 %a
+}
+
+;--- short.ll
+target triple = "m68k-apple-macos"
+
+;; 32 bytes, then other data.
+@__mac_memory_config = global [8 x i32] [i32 1296387395, i32 65536, i32 0, i32 0, i32 0, i32 -1, i32 0, i32 0]
+@neighbour = global [4 x i32] [i32 -1431655766, i32 -1145324613, i32 -858993460, i32 -572662307]
+
+define void @__start() {
+  %r = call i32 @main()
+  ret void
+}
+
+define i32 @main() {
+  %a = load volatile i32, ptr @__mac_memory_config
+  %b = load volatile i32, ptr @neighbour
+  %c = add i32 %a, %b
+  ret i32 %c
 }
