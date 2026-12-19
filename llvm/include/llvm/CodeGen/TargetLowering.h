@@ -2428,6 +2428,15 @@ public:
     return false;
   }
 
+  /// Whether AtomicExpandPass lowers the atomic instructions of a function
+  /// whose module has the "single" thread model to plain ones and deletes its
+  /// fences. That is right when nothing can run between two instructions of
+  /// the program. A target whose single-threaded programs share memory with
+  /// interrupt or signal handlers returns false: its atomics and fences are
+  /// then expanded as in the other thread models, and keep their order.
+  /// Defaults to true.
+  virtual bool lowerAtomicsInSingleThreadModel() const { return true; }
+
   /// Whether a fence between the load-linked and the store-conditional can
   /// clear the reservation. If true, AtomicExpandPass places the release fence
   /// of a weak cmpxchg before the load-linked. Defaults to false.

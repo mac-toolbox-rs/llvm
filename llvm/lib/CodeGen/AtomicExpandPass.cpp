@@ -515,13 +515,16 @@ bool AtomicExpandImpl::processAtomicInstr(Instruction *I) {
 bool AtomicExpandImpl::run(Function &F,
                            const ModuleLibcallLoweringInfo &LibcallResult,
                            const TargetMachine *TM) {
-  SingleThreaded = F.getParent()->getThreadModel() == ThreadModel::Single;
-
   const auto *Subtarget = TM->getSubtargetImpl(F);
-  // In a single-threaded environment atomics are lowered to non-atomic form
+  TLI = Subtarget->getTargetLowering();
+
+  // In a single-threaded environment atomics are lowered to non-atomic form,
+  // unless the target keeps them for its interrupt or signal handlers.
+  SingleThreaded = F.getParent()->getThreadModel() == ThreadModel::Single &&
+                   TLI->lowerAtomicsInSingleThreadModel();
+
   if (!SingleThreaded && !Subtarget->enableAtomicExpand())
     return false;
-  TLI = Subtarget->getTargetLowering();
   LibcallLowering = &getLibcallLowering(LibcallResult, *Subtarget);
   DL = &F.getDataLayout();
 

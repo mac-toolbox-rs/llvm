@@ -33,12 +33,14 @@
 #include "llvm/IR/CallingConv.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/Utils/LowerAtomic.h"
 
 using namespace llvm;
 
@@ -212,11 +214,71 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
   setMinFunctionAlignment(Align(2));
 }
 
+/// Whether \p I is in a module with the "single" thread model.
+static bool isSingleThreaded(const Instruction *I) {
+  return I->getModule()->getThreadModel() == ThreadModel::Single;
+}
+
 TargetLoweringBase::AtomicExpansionKind
 M68kTargetLowering::shouldExpandAtomicRMWInIR(const AtomicRMWInst *RMW) const {
-  return Subtarget.atLeastM68020()
-             ? TargetLoweringBase::AtomicExpansionKind::CmpXChg
+  if (Subtarget.atLeastM68020())
+    return TargetLoweringBase::AtomicExpansionKind::CmpXChg;
+  // The 68000 has no compare-and-swap. A single-threaded program does the
+  // operation in line (emitExpandAtomicRMW); others call __sync_*.
+  return isSingleThreaded(RMW)
+             ? TargetLoweringBase::AtomicExpansionKind::CustomExpand
              : TargetLoweringBase::AtomicExpansionKind::None;
+}
+
+TargetLoweringBase::AtomicExpansionKind
+M68kTargetLowering::shouldExpandAtomicCmpXchgInIR(
+    const AtomicCmpXchgInst *CI) const {
+  // CAS on the 68020 and up; on the 68000 as for atomicrmw above.
+  if (!Subtarget.atLeastM68020() && isSingleThreaded(CI))
+    return TargetLoweringBase::AtomicExpansionKind::CustomExpand;
+  return TargetLoweringBase::AtomicExpansionKind::None;
+}
+
+/// Brackets the plain read-modify-write that replaces an atomic instruction of
+/// ordering \p Success (\p Failure for a cmpxchg that fails) with fences, so
+/// that it keeps its place among the other memory accesses. A fence on the
+/// M68k only stops the compiler from moving memory accesses across it.
+static void lowerToFencedReadModifyWrite(Instruction *I, AtomicOrdering Success,
+                                         AtomicOrdering Failure,
+                                         SyncScope::ID SSID,
+                                         function_ref<void()> Lower) {
+  IRBuilder<> Builder(I);
+  if (isReleaseOrStronger(Success))
+    Builder.CreateFence(Success == AtomicOrdering::SequentiallyConsistent
+                            ? AtomicOrdering::SequentiallyConsistent
+                            : AtomicOrdering::Release,
+                        SSID);
+  Instruction *Next = I->getNextNode();
+  Lower();
+  if (isAcquireOrStronger(Success) || isAcquireOrStronger(Failure)) {
+    Builder.SetInsertPoint(Next);
+    Builder.CreateFence(Success == AtomicOrdering::SequentiallyConsistent
+                            ? AtomicOrdering::SequentiallyConsistent
+                            : AtomicOrdering::Acquire,
+                        SSID);
+  }
+}
+
+// A single-threaded program on the 68000: nothing else runs on the processor
+// but interrupt code. The operation is a load, the change and a store, which
+// is atomic between the program's (cooperative) threads but not against an
+// interrupt that comes between the load and the store, as in the __sync_*
+// functions of a single-threaded runtime.
+void M68kTargetLowering::emitExpandAtomicRMW(AtomicRMWInst *AI) const {
+  lowerToFencedReadModifyWrite(AI, AI->getOrdering(), AI->getOrdering(),
+                               AI->getSyncScopeID(),
+                               [AI] { lowerAtomicRMWInst(AI); });
+}
+
+void M68kTargetLowering::emitExpandAtomicCmpXchg(AtomicCmpXchgInst *CI) const {
+  lowerToFencedReadModifyWrite(CI, CI->getSuccessOrdering(),
+                               CI->getFailureOrdering(), CI->getSyncScopeID(),
+                               [CI] { lowerAtomicCmpXchgInst(CI); });
 }
 
 Register

@@ -59,6 +59,7 @@ add_llvm_target(M68kCodeGen
   Support
   Target
   TargetParser
+  TransformUtils
 
   ADD_TO_COMPONENT
   M68k

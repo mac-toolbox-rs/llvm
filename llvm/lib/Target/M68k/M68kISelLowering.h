@@ -110,6 +110,17 @@ public:
   AtomicExpansionKind
   shouldExpandAtomicRMWInIR(const AtomicRMWInst *RMW) const override;
 
+  AtomicExpansionKind
+  shouldExpandAtomicCmpXchgInIR(const AtomicCmpXchgInst *CI) const override;
+
+  /// Programs share memory with interrupt code (and signal handlers), which
+  /// interrupts them between any two instructions: their atomics and fences
+  /// must keep their order in the "single" thread model too.
+  bool lowerAtomicsInSingleThreadModel() const override { return false; }
+
+  void emitExpandAtomicRMW(AtomicRMWInst *AI) const override;
+  void emitExpandAtomicCmpXchg(AtomicCmpXchgInst *CI) const override;
+
   /// If a physical register, this returns the register that receives the
   /// exception address on entry to an EH pad.
   Register
