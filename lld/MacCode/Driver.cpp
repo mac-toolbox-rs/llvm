@@ -33,6 +33,11 @@
 // code. --code writes the code resource alone (CODE 1, or the resource that
 // --code-resource names), for a tool that makes the Mac file itself.
 //
+// The SIZE resource's partition comes from --size and --min-size or, for a
+// program over the Mac SDK's C library, from its memory plan
+// (__mac_memory_config), which the linker resolves with --pool, --threads
+// and the other options of ../PEF/MemoryPlan.h.
+//
 // The Mac file holds no symbols and no debug information. --debug-file
 // writes them to a file of their own, for a debugger on another machine: an
 // ELF file with the image, a symbol for every name, and the objects' DWARF
@@ -41,6 +46,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "../PEF/MacFile.h"
+#include "../PEF/MemoryPlan.h"
 #include "lld/Common/Args.h"
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/Driver.h"
@@ -91,7 +97,9 @@ struct Config {
   std::string codeResource; // "TYPE,ID", or empty for an application
   std::vector<std::string> searchPaths;
   uint32_t sizeKB = 1024;            // the partition the program asks for
+  bool sizeGiven = false;            // --size was given
   std::optional<uint32_t> minSizeKB; // the least it accepts: sizeKB if unset
+  pef::MemoryOptions memory;         // the C library's memory plan
   uint32_t stack = 0;                // the stack, 0: the C library's default
   bool stackPaint = false;
   bool backgroundOnly = false;
@@ -449,6 +457,7 @@ private:
   bool layout();
   bool applyRelocs();
   bool setStack();
+  bool setMemoryPlan();
   bool checkMemory();
   void writeOutput();
   std::vector<uint8_t> makeDebugFile();
@@ -498,6 +507,16 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
         return a.substr(opt.size()).str();
       return std::nullopt;
     };
+    // The C library's memory plan: --pool, --threads, ...
+    auto memoryOption = [&] {
+      for (StringRef opt : pef::memoryOptionNames) {
+        if (std::optional<std::string> v = value(opt)) {
+          pef::setMemoryOption(opt, *v, c.memory);
+          return true;
+        }
+      }
+      return false;
+    };
 
     if (a == "--version" || a == "-v") {
       message(getLLDVersion() + " (classic Mac OS 68k linker)");
@@ -532,6 +551,7 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
     } else if (auto v = value("--size")) {
       if (StringRef(*v).getAsInteger(10, c.sizeKB) || c.sizeKB > 0x3fffff)
         error("bad memory partition size in " + a);
+      c.sizeGiven = true;
     } else if (auto v = value("--min-size")) {
       uint32_t kb;
       if (StringRef(*v).getAsInteger(10, kb) || kb > 0x3fffff)
@@ -541,6 +561,7 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
     } else if (auto v = value("--stack")) {
       if (StringRef(*v).getAsInteger(10, c.stack))
         error("bad stack size in " + a);
+    } else if (memoryOption()) {
     } else if (a.starts_with("--")) {
       warn("ignoring unknown option " + a);
     } else if (auto v = value("-o")) {
@@ -1122,6 +1143,25 @@ bool LinkerDriver::setStack() {
   return true;
 }
 
+// Resolve the C library's memory plan (its __mac_memory_config), write it
+// back, and take the SIZE resource's partition from it. A program without the
+// structure keeps the partition that --size and --min-size give. The whole
+// image counts against the partition, as in checkMemory.
+bool LinkerDriver::setMemoryPlan() {
+  Config &c = ctx.arg;
+  if (!c.codeResource.empty())
+    return true;
+  Value *v = ctx.value(pef::memoryConfigName);
+  if (!v || !v->rel)
+    return true;
+  MutableArrayRef<uint8_t> config;
+  if (v->value >= 0 && (uint64_t)v->value <= image.size())
+    config = MutableArrayRef<uint8_t>(image).drop_front(v->value);
+  return pef::applyMemoryPlan(pef::MemCpu::M68k, config, c.memory, image.size(),
+                              c.stack, ctx.value("pthread_create") != nullptr,
+                              c.sizeGiven, c.sizeKB, c.minSizeKB);
+}
+
 // Stop when the partition and stack options cannot work: the Segment Loader
 // loads the whole image into the partition, beside the stack and the heap.
 bool LinkerDriver::checkMemory() {
@@ -1512,7 +1552,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
   if (!makeSymbolTable())
     return;
   collectGarbage();
-  if (layout() && applyRelocs() && setStack() && checkMemory())
+  if (layout() && applyRelocs() && setStack() && setMemoryPlan() &&
+      checkMemory())
     writeOutput();
 }
 } // namespace

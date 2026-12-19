@@ -12,6 +12,7 @@
 #include "../XCOFF/Config.h"
 #include "../XCOFF/InputFiles.h"
 #include "../XCOFF/Symbols.h"
+#include "MemoryPlan.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringMap.h"
 #include <optional>
@@ -53,7 +54,9 @@ struct Config {
   std::vector<std::string> importFiles;
   std::vector<std::string> searchPaths;
   uint32_t sizeKB = 2048;           // the partition the program asks for
+  bool sizeGiven = false;            // --size was given
   std::optional<uint32_t> minSizeKB; // the least it accepts: sizeKB if unset
+  MemoryOptions memory;              // the C library's memory plan
   uint32_t stack = 0;                // the main thread's stack, 0: the default
   bool stackPaint = false;
   bool backgroundOnly = false;
