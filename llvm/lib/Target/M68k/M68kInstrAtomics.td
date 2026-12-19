@@ -6,33 +6,34 @@
 //
 //===----------------------------------------------------------------------===//
 
+// An atomic load or store of up to 32 bits is a move, which an interrupt
+// cannot split. The addressing modes are tried in the order of the plain
+// moves' (PC-relative and absolute before (An)), so that an access to a
+// global does not first load its address into a register.
 foreach size = [8, 16, 32] in {
-  def : Pat<(!cast<SDPatternOperator>("atomic_load_"#size) MxCP_ARI:$ptr),
-            (!cast<MxInst>("MOV"#size#"dj") !cast<MxMemOp>("MxARI"#size):$ptr)>;
+  defvar AtomicLoad = !cast<SDPatternOperator>("atomic_load_"#size);
+  defvar AtomicStore = !cast<SDPatternOperator>("atomic_store_"#size);
+  defvar VT = !cast<MxType>("MxType"#size).VT;
 
-  def : Pat<(!cast<SDPatternOperator>("atomic_load_"#size) MxCP_ARII:$ptr),
-            (!cast<MxInst>("MOV"#size#"df") !cast<MxMemOp>("MxARII"#size):$ptr)>;
+  foreach mode = [["k", "PCI"], ["q", "PCD"], ["f", "ARII"], ["p", "ARID"],
+                  ["b", "AL"], ["j", "ARI"]] in
+  def : Pat<(AtomicLoad !cast<ComplexPattern>("MxCP_"#mode[1]):$ptr),
+            (!cast<MxInst>("MOV"#size#"d"#mode[0])
+               !cast<MxMemOp>("Mx"#mode[1]#size):$ptr)>;
 
-  def : Pat<(!cast<SDPatternOperator>("atomic_load_"#size) MxCP_ARID:$ptr),
-            (!cast<MxInst>("MOV"#size#"dp") !cast<MxMemOp>("MxARID"#size):$ptr)>;
-
-  def : Pat<(!cast<SDPatternOperator>("atomic_load_"#size) MxCP_PCD:$ptr),
-            (!cast<MxInst>("MOV"#size#"dq") !cast<MxMemOp>("MxPCD"#size):$ptr)>;
-
-  def : Pat<(!cast<SDPatternOperator>("atomic_load_"#size) MxCP_PCI:$ptr),
-            (!cast<MxInst>("MOV"#size#"dk") !cast<MxMemOp>("MxPCI"#size):$ptr)>;
-
-  def : Pat<(!cast<SDPatternOperator>("atomic_store_"#size) !cast<MxRegOp>("MxDRD"#size):$val, MxCP_ARI:$ptr),
-            (!cast<MxInst>("MOV"#size#"jd") !cast<MxMemOp>("MxARI"#size):$ptr,
-                                            !cast<MxRegOp>("MxDRD"#size):$val)>;
-
-  def : Pat<(!cast<SDPatternOperator>("atomic_store_"#size) !cast<MxRegOp>("MxDRD"#size):$val, MxCP_ARII:$ptr),
-            (!cast<MxInst>("MOV"#size#"fd") !cast<MxMemOp>("MxARII"#size):$ptr,
-                                            !cast<MxRegOp>("MxDRD"#size):$val)>;
-
-  def : Pat<(!cast<SDPatternOperator>("atomic_store_"#size) !cast<MxRegOp>("MxDRD"#size):$val, MxCP_ARID:$ptr),
-            (!cast<MxInst>("MOV"#size#"pd") !cast<MxMemOp>("MxARID"#size):$ptr,
-                                            !cast<MxRegOp>("MxDRD"#size):$val)>;
+  foreach mode = [["f", "ARII"], ["p", "ARID"], ["b", "AL"], ["j", "ARI"]] in {
+    defvar Ptr = !cast<ComplexPattern>("MxCP_"#mode[1]);
+    defvar Mem = !cast<MxMemOp>("Mx"#mode[1]#size);
+    // clr.b, clr.w and clr.l: one instruction too (the 68000 reads the
+    // operand first, within the instruction).
+    def : Pat<(AtomicStore (VT 0), Ptr:$ptr),
+              (!cast<MxInst>("CLR"#size#mode[0]) Mem:$ptr)>;
+    def : Pat<(AtomicStore (VT imm:$val), Ptr:$ptr),
+              (!cast<MxInst>("MOV"#size#mode[0]#"i") Mem:$ptr, imm:$val)>;
+    def : Pat<(AtomicStore !cast<MxRegOp>("MxDRD"#size):$val, Ptr:$ptr),
+              (!cast<MxInst>("MOV"#size#mode[0]#"d") Mem:$ptr,
+                                                     !cast<MxRegOp>("MxDRD"#size):$val)>;
+  }
 }
 
 let Predicates = [AtLeastM68020] in {

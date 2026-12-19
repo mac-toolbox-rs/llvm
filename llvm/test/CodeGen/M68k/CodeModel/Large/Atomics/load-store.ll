@@ -1150,33 +1150,29 @@ define void @store_arid(ptr nonnull align 4 %a) {
 ; NO-ATOMIC-LABEL: store_arid:
 ; NO-ATOMIC:         .cfi_startproc
 ; NO-ATOMIC-NEXT:  ; %bb.0: ; %start
-; NO-ATOMIC-NEXT:    moveq #1, %d0
 ; NO-ATOMIC-NEXT:    move.l (4,%sp), %a0
-; NO-ATOMIC-NEXT:    move.l %d0, (32,%a0)
+; NO-ATOMIC-NEXT:    move.l #1, (32,%a0)
 ; NO-ATOMIC-NEXT:    rts
 ;
 ; NO-ATOMIC-PIC-LABEL: store_arid:
 ; NO-ATOMIC-PIC:         .cfi_startproc
 ; NO-ATOMIC-PIC-NEXT:  ; %bb.0: ; %start
-; NO-ATOMIC-PIC-NEXT:    moveq #1, %d0
 ; NO-ATOMIC-PIC-NEXT:    move.l (4,%sp), %a0
-; NO-ATOMIC-PIC-NEXT:    move.l %d0, (32,%a0)
+; NO-ATOMIC-PIC-NEXT:    move.l #1, (32,%a0)
 ; NO-ATOMIC-PIC-NEXT:    rts
 ;
 ; ATOMIC-LABEL: store_arid:
 ; ATOMIC:         .cfi_startproc
 ; ATOMIC-NEXT:  ; %bb.0: ; %start
-; ATOMIC-NEXT:    moveq #1, %d0
 ; ATOMIC-NEXT:    move.l (4,%sp), %a0
-; ATOMIC-NEXT:    move.l %d0, (32,%a0)
+; ATOMIC-NEXT:    move.l #1, (32,%a0)
 ; ATOMIC-NEXT:    rts
 ;
 ; ATOMIC-PIC-LABEL: store_arid:
 ; ATOMIC-PIC:         .cfi_startproc
 ; ATOMIC-PIC-NEXT:  ; %bb.0: ; %start
-; ATOMIC-PIC-NEXT:    moveq #1, %d0
 ; ATOMIC-PIC-NEXT:    move.l (4,%sp), %a0
-; ATOMIC-PIC-NEXT:    move.l %d0, (32,%a0)
+; ATOMIC-PIC-NEXT:    move.l #1, (32,%a0)
 ; ATOMIC-PIC-NEXT:    rts
 start:
   %1 = getelementptr inbounds i32, ptr %a, i32 8
