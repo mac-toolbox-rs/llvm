@@ -142,6 +142,10 @@ def CSR_NoRegs : CalleeSavedRegs<(add)>;
 def CSR_STD : CalleeSavedRegs<(add D2, D3, D4, D5, D6, D7,
                                    A2, A3, A4, A5, A6)>;
 
+// An interrupt handler (m68k_intrcc) saves every register it changes.
+def CSR_M68k_INTR : CalleeSavedRegs<(add D0, D1, D2, D3, D4, D5, D6, D7,
+                                         A0, A1, A2, A3, A4, A5, A6)>;
+
 // Pascal code and Toolbox traps on classic Mac OS may change D0-D2/A0-A1.
 def CSR_M68k_Pascal : CalleeSavedRegs<(add D3, D4, D5, D6, D7,
                                            A2, A3, A4, A5, A6)>;

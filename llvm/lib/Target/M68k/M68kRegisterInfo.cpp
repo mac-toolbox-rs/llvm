@@ -62,6 +62,11 @@ M68kRegisterInfo::M68kRegisterInfo(const M68kSubtarget &ST)
 
 const MCPhysReg *
 M68kRegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
+  // An interrupt handler returns to code that expects every register
+  // unchanged: it saves whatever it uses, also the registers that the
+  // functions it calls may change.
+  if (MF && MF->getFunction().getCallingConv() == CallingConv::M68k_INTR)
+    return CSR_M68k_INTR_SaveList;
   return CSR_STD_SaveList;
 }
 
