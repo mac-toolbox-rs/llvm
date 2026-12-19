@@ -867,11 +867,31 @@ void M68kInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
     Register SP = RI.getStackRegister();
     M68k::addRegIndirectWithDisp(BuildMI(MBB, MI, DL, get(M68k::LEA32p), SP),
                                  SP, false, -4);
-    BuildMI(MBB, MI, DL, get(M68k::MOVM32pm))
-        .addImm(0)
-        .addReg(SP)
-        .addImm(1 << RI.getSpillRegisterOrder(SrcFull))
-        .addReg(SrcFull, RegState::Implicit | getKillRegState(KillSrc));
+    if (Opc == M68k::MOV16rr && M68k::DR16RegClass.contains(DstReg)) {
+      // A word copy into a data register keeps the register's high word, as
+      // MOVE.W does: the high word can be live, as when the copy is the
+      // low-word half of an INSERT_SUBREG. So put the whole destination on
+      // the stack, the source's low word over its low word, and read it
+      // back. (MOVEM.W into a register would sign-extend.) Copies of a byte
+      // are not partial writes into a live register here: no pattern
+      // inserts a byte into a wider value.
+      BuildMI(MBB, MI, DL, get(M68k::MOVM32pm))
+          .addImm(0)
+          .addReg(SP)
+          .addImm(1 << RI.getSpillRegisterOrder(DstFull))
+          .addReg(DstFull, RegState::Implicit);
+      BuildMI(MBB, MI, DL, get(M68k::MOVM16pm))
+          .addImm(2)
+          .addReg(SP)
+          .addImm(1 << RI.getSpillRegisterOrder(SrcFull))
+          .addReg(SrcReg, RegState::Implicit | getKillRegState(KillSrc));
+    } else {
+      BuildMI(MBB, MI, DL, get(M68k::MOVM32pm))
+          .addImm(0)
+          .addReg(SP)
+          .addImm(1 << RI.getSpillRegisterOrder(SrcFull))
+          .addReg(SrcFull, RegState::Implicit | getKillRegState(KillSrc));
+    }
     BuildMI(MBB, MI, DL, get(M68k::MOVM32mp))
         .addImm(1 << RI.getSpillRegisterOrder(DstFull))
         .addImm(0)
