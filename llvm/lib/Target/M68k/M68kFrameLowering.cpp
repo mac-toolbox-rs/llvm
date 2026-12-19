@@ -199,28 +199,65 @@ void M68kFrameLowering::BuildStackAlignAND(MachineBasicBlock &MBB,
                                            const DebugLoc &DL, unsigned Reg,
                                            uint64_t MaxAlign) const {
   uint64_t Val = -MaxAlign;
-  unsigned AndOp = M68k::AND32di;
-  unsigned MovOp = M68k::MOV32rr;
 
   // This function is normally used with SP which is Address Register, but AND,
   // or any other logical instructions in M68k do not support ARs so we need
-  // to use a temp Data Register to perform the op.
-  unsigned Tmp = M68k::D0;
+  // to use a temp Data Register to perform the op. The prologue runs before
+  // the function reads its arguments, so the register must not hold one:
+  // fastcc passes the first integer argument in D0, the C convention an
+  // inreg argument or struct-return pointer. Nor may it be one that the
+  // function must preserve (an interrupt handler preserves all of them, and
+  // saves them only after this).
+  const TargetRegisterInfo *RegInfo = TRI;
+  const MCPhysReg *CSRegs = TRI->getCalleeSavedRegs(MBB.getParent());
+  auto IsFree = [&](MCRegister R) {
+    for (const MCPhysReg *CS = CSRegs; CS && *CS; ++CS)
+      if (RegInfo->regsOverlap(*CS, R))
+        return false;
+    return llvm::none_of(MBB.liveins(),
+                         [&](const MachineBasicBlock::RegisterMaskPair &P) {
+                           return RegInfo->regsOverlap(P.PhysReg, R);
+                         });
+  };
+  for (MCRegister Tmp : {M68k::D0, M68k::D1}) {
+    if (!IsFree(Tmp))
+      continue;
+    BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32rr), Tmp)
+        .addReg(Reg)
+        .setMIFlag(MachineInstr::FrameSetup);
 
-  BuildMI(MBB, MBBI, DL, TII.get(MovOp), Tmp)
+    MachineInstr *MI = BuildMI(MBB, MBBI, DL, TII.get(M68k::AND32di), Tmp)
+                           .addReg(Tmp)
+                           .addImm(Val)
+                           .setMIFlag(MachineInstr::FrameSetup);
+
+    // The CCR implicit def is dead.
+    MI->getOperand(3).setIsDead();
+
+    BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32rr), Reg)
+        .addReg(Tmp)
+        .setMIFlag(MachineInstr::FrameSetup);
+    return;
+  }
+
+  // Both hold arguments: align a copy of the register on the stack, where
+  // ANDI can reach it, and load it back.
+  //   move.l %sp,-(%sp); andi.l #-N,(%sp); movea.l (%sp),%sp
+  // (Whether the word pushed is the stack pointer before or after the
+  // decrement, the result is aligned and below the stack pointer.)
+  BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32er))
+      .addReg(Reg)
       .addReg(Reg)
       .setMIFlag(MachineInstr::FrameSetup);
-
-  MachineInstr *MI = BuildMI(MBB, MBBI, DL, TII.get(AndOp), Tmp)
-                         .addReg(Tmp)
+  MachineInstr *MI = BuildMI(MBB, MBBI, DL, TII.get(M68k::AND32ji))
+                         .addReg(Reg)
                          .addImm(Val)
                          .setMIFlag(MachineInstr::FrameSetup);
-
-  // The CCR implicit def is dead.
-  MI->getOperand(3).setIsDead();
-
-  BuildMI(MBB, MBBI, DL, TII.get(MovOp), Reg)
-      .addReg(Tmp)
+  for (MachineOperand &MO : MI->implicit_operands())
+    if (MO.isReg() && MO.isDef() && MO.getReg() == M68k::CCR)
+      MO.setIsDead();
+  BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32aj), Reg)
+      .addReg(Reg)
       .setMIFlag(MachineInstr::FrameSetup);
 }
 
