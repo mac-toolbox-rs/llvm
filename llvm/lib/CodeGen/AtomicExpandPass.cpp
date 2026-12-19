@@ -69,6 +69,10 @@ class AtomicExpandImpl {
   const LibcallLoweringInfo *LibcallLowering = nullptr;
   const DataLayout *DL = nullptr;
   bool SingleThreaded = false;
+  // Whether an atomic operation that the target has no instruction for is done
+  // in line instead of by a library call: in the "single" thread model, for a
+  // target that keeps its atomics there (lowerAtomicsInSingleThreadModel).
+  bool InlineUnsupportedAtomics = false;
 
 private:
   /// Callback type for emitting a cmpxchg instruction during RMW expansion.
@@ -155,6 +159,8 @@ private:
                                 CreateCmpXchgInstFun CreateCmpXchg);
 
   bool lowerToNonAtomic(Instruction *I);
+  template <typename Inst>
+  bool lowerToOrderedNonAtomic(Inst *I, AtomicOrdering Order);
   bool processAtomicInstr(Instruction *I);
 
 public:
@@ -378,6 +384,18 @@ bool AtomicExpandImpl::lowerToNonAtomic(Instruction *I) {
   return false;
 }
 
+/// Lowers an atomic instruction to plain memory operations that keep its place
+/// among the other memory accesses: they are volatile, so that they are not
+/// combined, repeated, removed or moved out of a loop, and stand between the
+/// fences that ordering \p Order asks for. An interrupt or signal handler can
+/// come between two of these operations, as it can in a library function.
+template <typename Inst>
+bool AtomicExpandImpl::lowerToOrderedNonAtomic(Inst *I, AtomicOrdering Order) {
+  I->setVolatile(true);
+  bracketInstWithFences(I, Order);
+  return lowerToNonAtomic(I);
+}
+
 bool AtomicExpandImpl::processAtomicInstr(Instruction *I) {
   if (SingleThreaded)
     return lowerToNonAtomic(I);
@@ -387,6 +405,8 @@ bool AtomicExpandImpl::processAtomicInstr(Instruction *I) {
       return false;
 
     if (!atomicSizeSupported(TLI, LI)) {
+      if (InlineUnsupportedAtomics)
+        return lowerToOrderedNonAtomic(LI, LI->getOrdering());
       expandAtomicLoadToLibcall(LI);
       return true;
     }
@@ -411,6 +431,8 @@ bool AtomicExpandImpl::processAtomicInstr(Instruction *I) {
       return false;
 
     if (!atomicSizeSupported(TLI, SI)) {
+      if (InlineUnsupportedAtomics)
+        return lowerToOrderedNonAtomic(SI, SI->getOrdering());
       expandAtomicStoreToLibcall(SI);
       return true;
     }
@@ -440,6 +462,8 @@ bool AtomicExpandImpl::processAtomicInstr(Instruction *I) {
       // Elementwise expansion may split an atomicrmw into smaller, supported
       // atomic sizes.
       if (!IsElementwiseExpand) {
+        if (InlineUnsupportedAtomics)
+          return lowerToOrderedNonAtomic(RMWI, RMWI->getOrdering());
         expandAtomicRMWToLibcall(RMWI);
         return true;
       }
@@ -468,6 +492,8 @@ bool AtomicExpandImpl::processAtomicInstr(Instruction *I) {
 
   if (auto *CASI = dyn_cast<AtomicCmpXchgInst>(I)) {
     if (!atomicSizeSupported(TLI, CASI)) {
+      if (InlineUnsupportedAtomics)
+        return lowerToOrderedNonAtomic(CASI, CASI->getMergedOrdering());
       expandAtomicCASToLibcall(CASI);
       return true;
     }
@@ -515,13 +541,17 @@ bool AtomicExpandImpl::processAtomicInstr(Instruction *I) {
 bool AtomicExpandImpl::run(Function &F,
                            const ModuleLibcallLoweringInfo &LibcallResult,
                            const TargetMachine *TM) {
-  SingleThreaded = F.getParent()->getThreadModel() == ThreadModel::Single;
-
   const auto *Subtarget = TM->getSubtargetImpl(F);
-  // In a single-threaded environment atomics are lowered to non-atomic form
+  TLI = Subtarget->getTargetLowering();
+
+  // In a single-threaded environment atomics are lowered to non-atomic form,
+  // unless the target keeps them for its interrupt or signal handlers.
+  bool IsSingle = F.getParent()->getThreadModel() == ThreadModel::Single;
+  SingleThreaded = IsSingle && TLI->lowerAtomicsInSingleThreadModel();
+  InlineUnsupportedAtomics = IsSingle && !SingleThreaded;
+
   if (!SingleThreaded && !Subtarget->enableAtomicExpand())
     return false;
-  TLI = Subtarget->getTargetLowering();
   LibcallLowering = &getLibcallLowering(LibcallResult, *Subtarget);
   DL = &F.getDataLayout();
 
