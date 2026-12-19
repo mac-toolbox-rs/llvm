@@ -1,6 +1,7 @@
 add_lld_library(lldPEF
   Driver.cpp
   MacFile.cpp
+  MemoryPlan.cpp
   Writer.cpp
 
   LINK_COMPONENTS

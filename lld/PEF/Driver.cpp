@@ -23,6 +23,11 @@
 // - Csects that nothing reaches from the entry point or the constructor and
 //   destructor tables are removed.
 //
+// The SIZE resource's partition comes from --size and --min-size or, for a
+// program over the Mac SDK's C library, from its memory plan
+// (__mac_memory_config), which the linker resolves with --pool, --threads
+// and the other options of MemoryPlan.h.
+//
 //===----------------------------------------------------------------------===//
 
 #include "Config.h"
@@ -140,6 +145,16 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
         return a.substr(opt.size()).str();
       return std::nullopt;
     };
+    // The C library's memory plan: --pool, --threads, ...
+    auto memoryOption = [&] {
+      for (StringRef opt : memoryOptionNames) {
+        if (std::optional<std::string> v = value(opt)) {
+          setMemoryOption(opt, *v, c.memory);
+          return true;
+        }
+      }
+      return false;
+    };
 
     if (a == "--version" || a == "-v") {
       message(getLLDVersion() + " (PEF linker)");
@@ -176,6 +191,7 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
     } else if (auto v = value("--size")) {
       if (StringRef(*v).getAsInteger(10, c.sizeKB) || c.sizeKB > 0x3fffff)
         error("bad memory partition size in " + a);
+      c.sizeGiven = true;
     } else if (auto v = value("--min-size")) {
       uint32_t kb;
       if (StringRef(*v).getAsInteger(10, kb) || kb > 0x3fffff)
@@ -187,6 +203,7 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
         error("bad stack size in " + a);
     } else if (auto v = value("--entry")) {
       c.entry = *v;
+    } else if (memoryOption()) {
     } else if (a.starts_with("--")) {
       warn("ignoring unknown option " + a);
     } else if (auto v = value("-o")) {
@@ -203,12 +220,6 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
       inputs.push_back(a.str());
     }
   }
-  if (c.sizeKB == 0)
-    error("--size 0: the partition must be at least 1 KiB");
-  if (c.minSizeKB && (*c.minSizeKB == 0 || *c.minSizeKB > c.sizeKB))
-    error("--min-size " + Twine(*c.minSizeKB) +
-          ": the minimum partition must be from 1 to --size (" +
-          Twine(c.sizeKB) + ") KiB");
   if (c.stack && c.stack < minStack)
     error("--stack " + Twine(c.stack) + ": the stack must be at least " +
           Twine(minStack) + " bytes");

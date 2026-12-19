@@ -1,0 +1,9 @@
+# The memory-plan test vectors of the Mac SDK (tools/link/memory-vectors.json,
+# copied to Inputs/), which its macres.py passes: each PowerPC vector linked
+# with pef-ld must give the same structure, SIZE resource, notes or error.
+# MacCode/memory-vectors.ll runs the 68k vectors.
+
+# RUN: rm -rf %t
+# RUN: %python %S/Inputs/memory-vectors.py ppc %S/Inputs/memory-vectors.json \
+# RUN:   %t llc pef-ld | FileCheck %s
+# CHECK: 23 of 23 ppc memory vectors agree

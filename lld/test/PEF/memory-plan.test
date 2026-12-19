@@ -1,0 +1,149 @@
+# The C library's memory plan (the Mac SDK's macmem.h): the linker resolves
+# the program's __mac_memory_config from --pool and the other options, the
+# environment, the program's values and the defaults, writes it back with
+# MEMC_LINKED, and computes the SIZE resource from it. As the SDK's
+# peflink.py (macres.py) does, byte for byte.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llc -filetype=obj und.ll -o und.o
+# RUN: llc -filetype=obj ro.ll -o ro.o
+# RUN: llc -filetype=obj none.ll -o none.o
+
+## Undeclared, with threads: the defaults, threads and proxies counted but
+## not pre-made (no MEMC_THREADS_SET), the stale linker flags and the
+## reserved words cleared, the SIZE the plan needs (at least 2048 KiB).
+# RUN: pef-ld -o und.bin und.o 2>&1 | count 0
+# RUN: %python %S/Inputs/meminfo.py und.bin | FileCheck %s --check-prefix=UND
+# UND:      SIZE -1: flags 18c0 size 2048 min 2048
+# UND-NEXT: MEMC flags 8000 pool 524288 pool_min 131072 toolbox 131072 threads 4 proxies 2 thread_stack 65536 overflow_max 0 size 2048 min 2048 reserved 0000000000000000
+
+## The options declare the plan; given threads and proxies are pre-made
+## (0x20, 0x40), and --mem-flags adds report (0x10) and no-alert (0x08).
+# RUN: pef-ld -o opts.bin und.o --pool 1024 --threads=3 --proxies 1 \
+# RUN:   --mem-flags report,no-alert
+# RUN: %python %S/Inputs/meminfo.py opts.bin | FileCheck %s --check-prefix=OPTS
+# OPTS:      SIZE -1: flags 18c0 size 1600 min 832
+# OPTS-NEXT: MEMC flags c078 pool 1048576 pool_min 262144 toolbox 131072 threads 3 proxies 1 thread_stack 65536 overflow_max 0 size 1600 min 832
+
+## An option wins over the environment, which declares the plan too.
+# RUN: env MAC_POOL=768 MAC_THREADS=1 pef-ld -o env.bin und.o --pool 640
+# RUN: %python %S/Inputs/meminfo.py env.bin | FileCheck %s --check-prefix=ENV
+# ENV: MEMC flags c020 pool 655360 pool_min 163840 toolbox 131072 threads 1 proxies 2 thread_stack 65536 overflow_max 0 size 1136 min 656
+
+## The flags come from MAC_MEM_FLAGS unless --mem-flags is given, even empty;
+## flags alone do not declare the plan.
+# RUN: env MAC_MEM_FLAGS=pool-fixed pef-ld -o flags1.bin und.o
+# RUN: %python %S/Inputs/meminfo.py flags1.bin | FileCheck %s --check-prefix=FLAGS1
+# RUN: env MAC_MEM_FLAGS=pool-fixed pef-ld -o flags2.bin und.o --mem-flags=
+# RUN: %python %S/Inputs/meminfo.py flags2.bin | FileCheck %s --check-prefix=FLAGS2
+# FLAGS1: MEMC flags 8001 {{.*}} size 2048 min 2048
+# FLAGS2: MEMC flags 8000 {{.*}} size 2048 min 2048
+
+## Everything else, and a huge --overflow-max, which means "no cap".
+# RUN: pef-ld -o more.bin und.o --overflow-max 99999999 --stack 131072 \
+# RUN:   --toolbox 300 --pool-min 100 --thread-stack 32
+# RUN: %python %S/Inputs/meminfo.py more.bin | FileCheck %s --check-prefix=MORE
+# MORE: MEMC flags c000 pool 524288 pool_min 102400 toolbox 307200 threads 4 proxies 2 thread_stack 32768 overflow_max ffffffff size 1328 min 912
+
+## A read-only definition lies in the code section and is resolved there.
+## Its structure declares the plan and pre-makes no threads (threads 0).
+# RUN: pef-ld -o ro.bin ro.o --map ro.map
+# RUN: FileCheck %s --check-prefix=ROMAP --input-file ro.map
+# RUN: %python %S/Inputs/meminfo.py ro.bin | FileCheck %s --check-prefix=RO
+# ROMAP: code 00000080 00000030 __mac_memory_config
+# RO:      SIZE -1: flags 18c0 size 1360 min 592
+# RO-NEXT: MEMC flags c060 pool 1048576 pool_min 262144 toolbox 131072 threads 0 proxies 0 thread_stack 65536 overflow_max 0 size 1360 min 592
+
+## --min-size alone may be above 2048 KiB when the plan's size is.
+# RUN: pef-ld -o min.bin und.o --pool 4096 --min-size 3000
+# RUN: %python %S/Inputs/meminfo.py min.bin | FileCheck %s --check-prefix=MIN
+# MIN: SIZE -1: flags 18c0 size 4800 min 3000
+
+## An undeclared plan takes a smaller --size, with a note; a SIZE resource
+## of the program's own (--program-size) replaces the linker's.
+# RUN: pef-ld -o small.bin und.o --size 160 2>&1 | FileCheck %s --check-prefix=SMALL
+# RUN: %python %S/Inputs/meminfo.py small.bin | FileCheck %s --check-prefix=SMALLSIZE
+# RUN: pef-ld -o prog.bin und.o --pool 4096 --program-size 1024,900 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=PROG
+# RUN: %python %S/Inputs/meminfo.py prog.bin | FileCheck %s --check-prefix=PROGSIZE
+# SMALL: pef-ld: note: a partition of 160 KiB is below the 832 KiB the C library's pool of 128 KiB needs; the pool shrinks to fit
+# SMALLSIZE: SIZE -1: flags 18c0 size 160 min 160
+# PROG: pef-ld: note: the program's own SIZE resource asks for 900 KiB, below the 1728 KiB its memory plan needs
+# PROGSIZE: MEMC flags c000 pool 4194304 pool_min 1048576 {{.*}} size 1024 min 900
+
+## Without the structure the options and the environment change nothing.
+# RUN: env SOURCE_DATE_EPOCH=0 pef-ld -o none1.bin --name none none.o
+# RUN: env SOURCE_DATE_EPOCH=0 MAC_POOL=x MAC_MEM_FLAGS=bad pef-ld -o none2.bin --name none \
+# RUN:   none.o --pool 4096 --threads 2 --mem-flags report --program-size 512
+# RUN: cmp none1.bin none2.bin
+# RUN: %python %S/Inputs/meminfo.py none1.bin | FileCheck %s --check-prefix=NONE
+# NONE: SIZE -1: flags 18c0 size 2048 min 2048
+# NONE-NOT: MEMC
+
+## Errors.
+# RUN: not pef-ld -o e.bin und.o --mem-flags fast 2>&1 | FileCheck %s --check-prefix=E1
+# RUN: env MAC_POOL=12K not pef-ld -o e.bin und.o 2>&1 | FileCheck %s --check-prefix=E2
+# RUN: not pef-ld -o e.bin und.o --threads 65535 2>&1 | FileCheck %s --check-prefix=E3
+# RUN: not pef-ld -o e.bin und.o --thread-stack 8 2>&1 | FileCheck %s --check-prefix=E4
+# RUN: not pef-ld -o e.bin und.o --pool abc 2>&1 | FileCheck %s --check-prefix=E5
+# RUN: not pef-ld -o e.bin und.o --pool 4096 --size 1024 2>&1 | FileCheck %s --check-prefix=E6
+# RUN: not pef-ld -o e.bin und.o --pool 4096 --min-size 1024 2>&1 | FileCheck %s --check-prefix=E7
+# RUN: not pef-ld -o e.bin und.o --pool 1024 --min-size 3000 2>&1 | FileCheck %s --check-prefix=E8
+# RUN: not pef-ld -o e.bin und.o --program-size 512,1024 2>&1 | FileCheck %s --check-prefix=E9
+# RUN: not pef-ld -o e.bin und.o --pool 9999999 2>&1 | FileCheck %s --check-prefix=E10
+# E1: error: memory flag 'fast': give pool-fixed, no-overflow, strict-threads, no-alert, report
+# E2: error: MAC_POOL='12K': give a whole number
+# E3: error: --threads 65535: at most 65534
+# E4: error: --thread-stack 8: at least 16 KiB
+# E5: error: --pool abc: give a whole number, 0 or more
+# E6: error: --size 1024: the declared memory needs a partition of at least 1728 KiB (pool 1024 KiB at the least)
+# E7: error: --min-size 1024: the declared memory needs a partition of at least 1728 KiB
+# E8: error: --min-size 3000: the minimum partition must be from 1 to --size (1728) KiB
+# E9: error: --min-size 1024: the minimum partition must be from 1 to --size (512) KiB
+# E10: error: --pool 9999999: too large
+
+#--- und.ll
+target triple = "powerpc-apple-macos9"
+
+;; Version 1 with stale linker flags (linked, threads-set, proxies-set),
+;; threads and proxies left to the linker (0xffff), sizes and reserved words
+;; not yet written.
+@__mac_memory_config = global [12 x i32] [i32 1296387395, i32 98400, i32 0, i32 0, i32 0, i32 -1, i32 0, i32 0, i32 1, i32 2, i32 3, i32 4]
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+
+define i32 @main() {
+  %a = load volatile i32, ptr @__mac_memory_config
+  %b = load volatile i32, ptr @__mac_stack_config
+  call void @pthread_create()
+  ret i32 %a
+}
+
+define void @pthread_create() {
+  ret void
+}
+
+#--- ro.ll
+target triple = "powerpc-apple-macos9"
+
+;; Declared (0x4000): a pool of 1 MiB, no threads, no proxies.
+@__mac_memory_config = constant [12 x i32] [i32 1296387395, i32 81920, i32 1048576, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0, i32 0]
+
+define i32 @main() {
+  %a = load volatile i32, ptr @__mac_memory_config
+  call void @pthread_create()
+  ret i32 %a
+}
+
+define void @pthread_create() {
+  ret void
+}
+
+#--- none.ll
+target triple = "powerpc-apple-macos9"
+
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+
+define i32 @main() {
+  %a = load volatile i32, ptr @__mac_stack_config
+  ret i32 %a
+}

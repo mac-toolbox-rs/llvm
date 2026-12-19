@@ -90,6 +90,7 @@ private:
   std::vector<uint8_t> makeLoader();
   std::vector<uint8_t> makePEF();
   void setStack();
+  void setMemoryPlan();
   void checkMemory();
   std::vector<uint8_t> makeDebugFile();
 
@@ -652,10 +653,46 @@ void Writer::setStack() {
   write32be(&dataImg[at + 8], ctx.arg.stackPaint ? 1 : 0);
 }
 
-// Stop when the minimum partition cannot hold the data section, the stack
-// and the least heap. The code is loaded outside the partition.
+// Resolve the C library's memory plan (its __mac_memory_config, in the data
+// or, defined read-only, in the code), write it back, and take the SIZE
+// resource's partition from it. A program without the structure keeps the
+// partition that --size and --min-size give. What the program takes of the
+// partition is its data section: the code is loaded outside it.
+void Writer::setMemoryPlan() {
+  Symbol *s = xcoff::symtabFind(memoryConfigName);
+  if (!s || s->kind != Symbol::Defined || !s->csect || !s->csect->live ||
+      s->csect->out == OutKind::Bss || s->csect->out == OutKind::Discard)
+    return;
+  bool threads = false;
+  for (StringRef name : {"pthread_create", ".pthread_create"}) {
+    Symbol *t = xcoff::symtabFind(name);
+    threads |= t && t->kind == Symbol::Defined && t->csect && t->csect->live;
+  }
+  std::vector<uint8_t> &img = isCode(s->csect) ? codeImg : dataImg;
+  uint32_t at = s->csect->outAddr + s->offset;
+  MutableArrayRef<uint8_t> config;
+  if (at <= img.size())
+    config = MutableArrayRef<uint8_t>(img).drop_front(at);
+  Config &c = ctx.arg;
+  applyMemoryPlan(MemCpu::PPC, config, c.memory, dataSize, c.stack, threads,
+                  c.sizeGiven, c.sizeKB, c.minSizeKB);
+}
+
+// Stop when the partition options cannot work, or when the minimum partition
+// cannot hold the data section, the stack and the least heap. The code is
+// loaded outside the partition.
 void Writer::checkMemory() {
   const Config &c = ctx.arg;
+  if (c.sizeKB == 0) {
+    error("--size 0: the partition must be at least 1 KiB");
+    return;
+  }
+  if (c.minSizeKB && (*c.minSizeKB == 0 || *c.minSizeKB > c.sizeKB)) {
+    error("--min-size " + Twine(*c.minSizeKB) +
+          ": the minimum partition must be from 1 to --size (" +
+          Twine(c.sizeKB) + ") KiB");
+    return;
+  }
   uint32_t least = c.minSizeKB.value_or(c.sizeKB);
   uint64_t need = (uint64_t)dataSize + c.stack + minHeap;
   if (need <= (uint64_t)least * 1024)
@@ -946,6 +983,11 @@ void Writer::run() {
   if (errorCount())
     return;
   setStack();
+  if (errorCount())
+    return;
+  setMemoryPlan();
+  if (errorCount())
+    return;
   checkMemory();
   if (errorCount())
     return;
