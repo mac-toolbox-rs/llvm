@@ -653,6 +653,23 @@ void Writer::setStack() {
   write32be(&dataImg[at + 8], ctx.arg.stackPaint ? 1 : 0);
 }
 
+// The bytes that a defined symbol's object takes: to the end of its csect
+// or, when other symbols of the object file are defined further on in the
+// same csect (an object without -fdata-sections), to the next of them.
+// XCOFF gives a label no size of its own.
+static uint32_t objectSize(const Symbol *s) {
+  const InputCsect *c = s->csect;
+  uint32_t end = c->size;
+  if (c->file)
+    for (const xcoff::SymRef &r : c->file->syms)
+      if (r.csect == c && r.valid && !r.absolute && r.value > c->oldAddr) {
+        uint32_t off = r.value - c->oldAddr;
+        if (off > s->offset && off < end)
+          end = off;
+      }
+  return end > s->offset ? end - s->offset : 0;
+}
+
 // Resolve the C library's memory plan (its __mac_memory_config, in the data
 // or, defined read-only, in the code), write it back, and take the SIZE
 // resource's partition from it. A program without the structure keeps the
@@ -672,7 +689,8 @@ void Writer::setMemoryPlan() {
   uint32_t at = s->csect->outAddr + s->offset;
   MutableArrayRef<uint8_t> config;
   if (at <= img.size())
-    config = MutableArrayRef<uint8_t>(img).drop_front(at);
+    config = MutableArrayRef<uint8_t>(img).drop_front(at).take_front(
+        objectSize(s));
   Config &c = ctx.arg;
   applyMemoryPlan(MemCpu::PPC, config, c.memory, dataSize, c.stack, threads,
                   c.sizeGiven, c.sizeKB, c.minSizeKB);
