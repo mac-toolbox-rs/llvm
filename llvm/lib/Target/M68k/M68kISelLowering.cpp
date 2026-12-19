@@ -621,6 +621,10 @@ SDValue M68kTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   bool IsSibcall = false;
   M68kMachineFunctionInfo *MFI = MF.getInfo<M68kMachineFunctionInfo>();
   // const M68kRegisterInfo *TRI = Subtarget.getRegisterInfo();
+  // A call whose result does not fit the return registers comes here with
+  // IsTailCall cleared and a pointer to a temporary in this function's frame
+  // as its struct-return argument (sret demotion): it cannot be a tail call.
+  bool TailCallPossible = IsTailCall;
 
   if (CallConv == CallingConv::M68k_INTR)
     report_fatal_error("M68k interrupts may not be called directly");
@@ -642,6 +646,11 @@ SDValue M68kTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   bool IsMustTail = CLI.CB && CLI.CB->isMustTailCall();
   if (IsMustTail) {
+    // A demoted result would be written to the temporary in a frame that
+    // the jump has already left.
+    if (!TailCallPossible)
+      report_fatal_error("failed to perform tail call elimination on a call "
+                         "site marked musttail");
     // Force this to be a tail call.  The verifier rules are enough to ensure
     // that we can lower this successfully without moving the return address
     // around.
