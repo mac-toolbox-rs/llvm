@@ -76,14 +76,19 @@ struct Ctx {
   llvm::DenseMap<Symbol *, ImportRef> imports;
   std::vector<ImportSym *> used; // imports in order of first use
 
-  // The constructor and destructor tables, as one csect: the descriptors of
-  // the __sinit* functions, then those of the __sterm* functions.
+  // The constructor and destructor tables, in the data section in this
+  // order: the .preinit_array csects, the constructor table, the destructor
+  // table. An entry is either a pointer that the linker writes, to the
+  // descriptor of a __sinit* or __sterm* function, or a csect named
+  // .preinit_array..., .init_array... or .fini_array... that holds pointers
+  // itself (picolibc's .fini_array_onexit: the function that runs the
+  // atexit list). tableParts holds the pieces in order, from tables, the
+  // linker's first csect, from which the table symbols are defined; the
+  // linker's entries are in linker-made csects, whose descriptors
+  // tableSlots gives.
   InputCsect *tables = nullptr;
-  std::vector<Symbol *> inits, finis;
-  // Csects named .fini_array... (picolibc's .fini_array_onexit: a pointer to
-  // the descriptor of the function that runs the atexit list), placed right
-  // after the tables as the destructor table's last words.
-  std::vector<InputCsect *> finiTail;
+  std::vector<InputCsect *> tableParts;
+  llvm::DenseMap<InputCsect *, std::vector<Symbol *>> tableSlots;
 
   void reset() { *this = Ctx(); }
 };
