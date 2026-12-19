@@ -39,6 +39,7 @@
 #include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
@@ -462,15 +463,77 @@ void LinkerDriver::resolveUndefined() {
   }
 }
 
-// clang names each static constructor's descriptor __sinit<priority>_... and
-// each destructor's __sterm<priority>_..., with the priority as 8 hex digits,
-// for the AIX binder to collect. Collect them into one table, lowest priority
-// first and then in link order: the C library runs it between
-// __init_array_start and __init_array_end, and __fini_array_start and
-// __fini_array_end (backwards).
+namespace {
+// Which table a csect belongs to by its name: 0 none, 1 .preinit_array,
+// 2 .init_array, 3 .fini_array. A name that only begins with the table's
+// (picolibc's .fini_array_onexit) is part of it too.
+int tableOf(StringRef name) {
+  int n = 0;
+  for (StringRef t : {".preinit_array", ".init_array", ".fini_array"}) {
+    ++n;
+    if (name.starts_with(t))
+      return n;
+  }
+  return 0;
+}
+
+// clang's sinit/sterm priority of a C/GNU priority (mapToSinitPriority in
+// PPCAsmPrinter.cpp), which keeps their order; beyond 65535, after it.
+uint64_t sinitPriority(uint64_t p) {
+  if (p <= 20)
+    return p;
+  if (p < 81)
+    return 20 + (p - 20) * 16;
+  if (p <= 1124)
+    return 1004 + (p - 81);
+  if (p < 64512)
+    return 2047 + (p - 1124) * 33878;
+  if (p <= 65535)
+    return 2147482625u + (p - 64512);
+  return 0x80000000u + std::min<uint64_t>(p - 65535, 0x7fffffff);
+}
+
+// Where a table csect goes among the __sinit/__sterm descriptors, which
+// are ordered by the priority in their names. As code-ld orders the same
+// sections (MacCode/Driver.cpp, priorityOf): .init_array.101 by its number;
+// .init_array, where clang puts the constructors without a priority, at the
+// default one (65535); and after all others a name that only begins with
+// the table's, such as .fini_array_onexit. GNU linker scripts put those
+// last (KEEP (*(.fini_array*)) after the sorted ones), so that
+// __libc_fini_array, which walks the table backwards, runs the atexit
+// functions before the destructors.
+uint64_t tableKey(StringRef name) {
+  for (StringRef t : {".preinit_array", ".init_array", ".fini_array"})
+    if (name.starts_with(t) && name != t && name.substr(t.size(), 1) != ".")
+      return uint64_t(1) << 32;
+  StringRef tail = name.substr(name.rfind('.') + 1);
+  uint64_t p;
+  if (tail.empty() || !llvm::all_of(tail, isDigit) || tail.getAsInteger(10, p))
+    return sinitPriority(65535);
+  return sinitPriority(p);
+}
+} // namespace
+
+// Build the constructor and destructor tables, which the C library runs
+// from __init_array_start to __init_array_end and from __fini_array_end
+// back to __fini_array_start. clang names each static constructor's
+// descriptor __sinit<priority>_... and each destructor's __sterm<priority>_...,
+// with the priority as 8 hex digits, for the AIX binder to collect; a csect
+// named .preinit_array..., .init_array... or .fini_array... (a pointer that
+// the program puts there itself) is part of its table too, as it is in
+// ELF. Each table is ordered by priority, lowest first, and then in link
+// order. Such a csect stays whenever its object is linked, in the data
+// section even when it is read-only (a const pointer is an XMC_RO csect in
+// .text with -mxcoff-roptrs): only data can hold a pointer that the loader
+// relocates.
 void LinkerDriver::makeTables() {
+  struct Entry {
+    uint64_t key;
+    Symbol *desc;     // a __sinit or __sterm descriptor
+    InputCsect *data; // or a csect of pointers
+  };
+  std::vector<Entry> lists[4];
   DenseSet<Symbol *> seen;
-  std::vector<std::pair<uint32_t, Symbol *>> inits, finis;
   for (ObjFile *f : xcoff::ctx.objects) {
     for (const SymRef &r : f->syms) {
       Symbol *s = r.sym;
@@ -484,48 +547,63 @@ void LinkerDriver::makeTables() {
       if (s->name.substr(7, 8).getAsInteger(16, priority) ||
           !seen.insert(s).second)
         continue;
-      (init ? inits : finis).push_back({priority, s});
+      lists[init ? 2 : 3].push_back({priority, s, nullptr});
+    }
+    for (InputCsect *c : f->csects) {
+      int t = tableOf(c->name);
+      if (t && c->symType == XCOFF::XTY_SD &&
+          (c->smc == XCOFF::XMC_RW || c->smc == XCOFF::XMC_RO) &&
+          c->out != OutKind::Discard && c->size && c->size % 4 == 0)
+        lists[t].push_back({tableKey(c->name), nullptr, c});
     }
   }
-  for (auto *list : {&inits, &finis}) {
-    llvm::stable_sort(*list, llvm::less_first());
-    for (auto [priority, s] : *list)
-      (list == &inits ? ctx.inits : ctx.finis).push_back(s);
+
+  // The pieces in order. A run of descriptors goes into one linker-made
+  // csect: a program without table csects of its own (other than
+  // .fini_array_onexit) has its tables in one, as before.
+  InputCsect *run = ctx.tables;
+  run->size = 0;
+  ctx.tableParts = {run};
+  uint32_t pos = 0, bounds[4][2] = {};
+  for (int t = 1; t <= 3; ++t) {
+    llvm::stable_sort(lists[t], [](const Entry &a, const Entry &b) {
+      return a.key < b.key;
+    });
+    bounds[t][0] = pos;
+    for (const Entry &e : lists[t]) {
+      if (e.data) {
+        e.data->out = OutKind::Data;
+        e.data->alignLog2 = 2;
+        ctx.tableParts.push_back(e.data);
+        pos += e.data->size;
+        run = nullptr;
+        continue;
+      }
+      if (!run) {
+        run = make<InputCsect>(*ctx.tables);
+        run->size = 0;
+        ctx.tableParts.push_back(run);
+      }
+      ctx.tableSlots[run].push_back(e.desc);
+      run->size += 4;
+      pos += 4;
+    }
+    bounds[t][1] = pos;
   }
 
-  // A csect named .fini_array... is a destructor table entry written as
-  // data. GNU linker scripts put such sections last in the destructor table
-  // (KEEP (*(.fini_array*)) after the sorted ones), so that
-  // __libc_fini_array, which walks the table backwards, runs them first:
-  // picolibc's atexit list before the static destructors. They stay
-  // whenever their object is linked, right after the table, in the data
-  // section even when they are read-only (a const pointer is an XMC_RO
-  // csect in .text with -mxcoff-roptrs): only data can hold a pointer
-  // that the loader relocates.
-  uint32_t tail = 0;
-  for (ObjFile *f : xcoff::ctx.objects)
-    for (InputCsect *c : f->csects)
-      if (c->name.starts_with(".fini_array") && c->symType == XCOFF::XTY_SD &&
-          (c->smc == XCOFF::XMC_RW || c->smc == XCOFF::XMC_RO) &&
-          c->out != OutKind::Discard && c->size && c->size % 4 == 0) {
-        c->out = OutKind::Data;
-        c->alignLog2 = 2;
-        ctx.finiTail.push_back(c);
-        tail += c->size;
-      }
-
-  InputCsect *c = ctx.tables;
-  c->size = 4 * (ctx.inits.size() + ctx.finis.size());
-  uint32_t ni = 4 * ctx.inits.size();
   for (StringRef name : tableSymbols) {
     Symbol *s = symtabFind(name);
-    if (!s || s->kind != Symbol::Defined || s->csect != c)
+    if (!s || s->kind != Symbol::Defined || s->csect != ctx.tables)
       continue;
-    if (name == "__init_array_end" || name == "__bothinit_array_end" ||
-        name == "__fini_array_start")
-      s->offset = ni;
-    else if (name == "__fini_array_end")
-      s->offset = c->size + tail;
+    s->offset = StringSwitch<uint32_t>(name)
+                    .Case("__preinit_array_start", bounds[1][0])
+                    .Case("__preinit_array_end", bounds[1][1])
+                    .Case("__init_array_start", bounds[2][0])
+                    .Case("__init_array_end", bounds[2][1])
+                    .Case("__bothinit_array_start", bounds[1][0])
+                    .Case("__bothinit_array_end", bounds[2][1])
+                    .Case("__fini_array_start", bounds[3][0])
+                    .Case("__fini_array_end", bounds[3][1]);
   }
 }
 
@@ -553,13 +631,15 @@ void LinkerDriver::markLive() {
   for (InputCsect *c : all)
     if (!ctx.arg.gc || c->isTOCAnchor())
       mark(c);
-  ctx.tables->live = true;
-  for (Symbol *s : ctx.inits)
-    mark(s->csect);
-  for (Symbol *s : ctx.finis)
-    mark(s->csect);
-  for (InputCsect *c : ctx.finiTail)
-    mark(c);
+  for (InputCsect *c : ctx.tableParts) {
+    if (c->file) {
+      mark(c);
+      continue;
+    }
+    c->live = true;
+    for (Symbol *s : ctx.tableSlots.lookup(c))
+      mark(s->csect);
+  }
   mark(symtabFind(ctx.arg.entry)->csect);
 
   while (!work.empty()) {

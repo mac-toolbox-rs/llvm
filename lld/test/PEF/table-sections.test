@@ -1,0 +1,99 @@
+## Csects named .preinit_array, .init_array... and .fini_array... (pointers
+## that a program puts there itself, as in ELF) are part of their tables,
+## ordered among the __sinit and __sterm descriptors by priority as code-ld
+## orders them: .init_array.00150 between priorities 101 and 200, an
+## unnumbered one at the default priority (65535), after the descriptors of
+## the same priority in its object. They used to be dropped (.preinit_array,
+## .init_array...) or put at the end of the destructor table whatever their
+## priority (.fini_array.N).
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llc -filetype=obj -function-sections %t/a.ll -o %t/a.o
+# RUN: pef-ld -o %t/a.bin --map %t/a.map --debug-file %t/a.xcoff \
+# RUN:   --imports %S/Inputs/imports.json %t/a.o
+# RUN: llvm-nm %t/a.xcoff > %t/a.nm
+# RUN: llvm-objdump -s -j .data %t/a.xcoff > %t/a.data
+# RUN: cat %t/a.map %t/a.nm %t/a.data | FileCheck %s
+
+# CHECK:      data 00000000 00000000 __array_tables
+# CHECK-NEXT: data 00000000 00000004 .preinit_array {{.*}}a.o
+# CHECK-NEXT: data 00000004 00000004 __array_tables
+# CHECK-NEXT: data 00000008 00000004 .init_array.00150 {{.*}}a.o
+# CHECK-NEXT: data 0000000c 00000004 __array_tables
+# CHECK-NEXT: data 00000010 00000004 .init_array {{.*}}a.o
+# CHECK-NEXT: data 00000014 00000004 .fini_array.00150 {{.*}}a.o
+# CHECK-NEXT: data 00000018 0000000c __array_tables
+# CHECK-NEXT: data 00000024 00000004 .fini_array {{.*}}a.o
+# CHECK-NEXT: data 00000028 00000004 .fini_array_onexit {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,CDEF:]] 0000000c c_def {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,C101:]] 0000000c c_101 {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,DDEF:]] 0000000c d_def {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,D300:]] 0000000c d_300 {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,D200:]] 0000000c d_200 {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,EXIT:]] 0000000c h_exit {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,HPRE:]] 0000000c h_pre {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,HI150:]] 0000000c h_init150 {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,HI:]] 0000000c h_init {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,HF150:]] 0000000c h_fini150 {{.*}}a.o
+# CHECK-NEXT: data [[#%.8x,HF:]] 0000000c h_fini {{.*}}a.o
+
+# CHECK-DAG:  2000002c D __fini_array_end
+# CHECK-DAG:  20000014 D __fini_array_start
+# CHECK-DAG:  20000014 D __init_array_end
+# CHECK-DAG:  20000004 D __init_array_start
+# CHECK-DAG:  20000000 D __preinit_array_start
+
+## The tables: h_pre; c_101, h_init150, c_def, h_init; h_fini150, d_200,
+## d_300, d_def, h_fini, h_exit (the C library runs the destructor table
+## backwards: the atexit list first, h_fini150 last).
+# CHECK:      Contents of section .data:
+# CHECK-NEXT: 20000000 [[#%.8x,HPRE]] [[#%.8x,C101]] [[#%.8x,HI150]] [[#%.8x,CDEF]]
+# CHECK-NEXT: 20000010 [[#%.8x,HI]] [[#%.8x,HF150]] [[#%.8x,D200]] [[#%.8x,D300]]
+# CHECK-NEXT: 20000020 [[#%.8x,DDEF]] [[#%.8x,HF]] [[#%.8x,EXIT]]
+
+#--- a.ll
+target datalayout = "E-m:a-p:32:32-Fi32-i64:64-n32-f64:32:64"
+target triple = "powerpc-apple-macos9"
+
+@llvm.global_ctors = appending global [2 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @c_def, ptr null }, { i32, ptr, ptr } { i32 101, ptr @c_101, ptr null }]
+@llvm.global_dtors = appending global [3 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @d_def, ptr null }, { i32, ptr, ptr } { i32 300, ptr @d_300, ptr null }, { i32, ptr, ptr } { i32 200, ptr @d_200, ptr null }]
+
+;; The atexit runner first: it still ends the destructor table.
+@p_exit = internal global ptr @h_exit, section ".fini_array_onexit"
+@p_pre = internal global ptr @h_pre, section ".preinit_array"
+@p_init150 = internal global ptr @h_init150, section ".init_array.00150"
+@p_init = internal global ptr @h_init, section ".init_array"
+@p_fini150 = internal global ptr @h_fini150, section ".fini_array.00150"
+@p_fini = internal global ptr @h_fini, section ".fini_array"
+@llvm.used = appending global [6 x ptr] [ptr @p_exit, ptr @p_pre, ptr @p_init150, ptr @p_init, ptr @p_fini150, ptr @p_fini], section "llvm.metadata"
+
+@__preinit_array_start = external global [0 x ptr]
+@__init_array_start = external global [0 x ptr]
+@__init_array_end = external global [0 x ptr]
+@__fini_array_start = external global [0 x ptr]
+@__fini_array_end = external global [0 x ptr]
+
+define void @c_def() { ret void }
+define void @c_101() { ret void }
+define void @d_def() { ret void }
+define void @d_300() { ret void }
+define void @d_200() { ret void }
+define internal void @h_exit() noinline { ret void }
+define internal void @h_pre() noinline { ret void }
+define internal void @h_init150() noinline { ret void }
+define internal void @h_init() noinline { ret void }
+define internal void @h_fini150() noinline { ret void }
+define internal void @h_fini() noinline { ret void }
+
+define i32 @main() {
+  %a = ptrtoint ptr @__preinit_array_start to i32
+  %b = ptrtoint ptr @__init_array_start to i32
+  %c = ptrtoint ptr @__init_array_end to i32
+  %d = ptrtoint ptr @__fini_array_start to i32
+  %e = ptrtoint ptr @__fini_array_end to i32
+  %s1 = add i32 %a, %b
+  %s2 = add i32 %s1, %c
+  %s3 = add i32 %s2, %d
+  %s4 = add i32 %s3, %e
+  ret i32 %s4
+}

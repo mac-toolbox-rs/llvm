@@ -200,14 +200,14 @@ void Writer::layout() {
     c->out = OutKind::Data;
     data.push_back(c);
   };
-  classify(ctx.tables);
-  // The destructor table's last words follow it (Driver.cpp, makeTables).
-  llvm::DenseSet<InputCsect *> tail(ctx.finiTail.begin(), ctx.finiTail.end());
-  for (InputCsect *c : ctx.finiTail)
+  // The tables first, their pieces together (Driver.cpp, makeTables).
+  llvm::DenseSet<InputCsect *> parts(ctx.tableParts.begin(),
+                                     ctx.tableParts.end());
+  for (InputCsect *c : ctx.tableParts)
     classify(c);
   for (ObjFile *f : xcoff::ctx.objects)
     for (InputCsect *c : f->csects)
-      if (!tail.count(c))
+      if (!parts.count(c))
         classify(c);
 
   uint32_t pos = 0;
@@ -974,13 +974,14 @@ void Writer::run() {
       if (!c->data.empty())
         memcpy(at(c, 0), c->data.data(), c->size);
 
-  // The constructor and destructor tables: pointers to descriptors.
-  size_t n = 0;
-  for (std::vector<Symbol *> *list : {&ctx.inits, &ctx.finis}) {
-    for (Symbol *s : *list) {
-      uint32_t slot = ctx.tables->outAddr + 4 * n++;
+  // The linker's entries of the constructor and destructor tables:
+  // pointers to descriptors.
+  for (InputCsect *c : ctx.tableParts) {
+    uint32_t slot = c->outAddr;
+    for (Symbol *s : ctx.tableSlots.lookup(c)) {
       write32be(&dataImg[slot], s->csect->outAddr + s->offset);
       fixups[slot] = {Fixup::Data};
+      slot += 4;
     }
   }
 
