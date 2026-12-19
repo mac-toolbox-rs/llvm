@@ -641,17 +641,15 @@ define void @store_arid(ptr nonnull align 4 %a) {
 ; NO-ATOMIC-LABEL: store_arid:
 ; NO-ATOMIC:         .cfi_startproc
 ; NO-ATOMIC-NEXT:  ; %bb.0: ; %start
-; NO-ATOMIC-NEXT:    moveq #1, %d0
 ; NO-ATOMIC-NEXT:    move.l (4,%sp), %a0
-; NO-ATOMIC-NEXT:    move.l %d0, (32,%a0)
+; NO-ATOMIC-NEXT:    move.l #1, (32,%a0)
 ; NO-ATOMIC-NEXT:    rts
 ;
 ; ATOMIC-LABEL: store_arid:
 ; ATOMIC:         .cfi_startproc
 ; ATOMIC-NEXT:  ; %bb.0: ; %start
-; ATOMIC-NEXT:    moveq #1, %d0
 ; ATOMIC-NEXT:    move.l (4,%sp), %a0
-; ATOMIC-NEXT:    move.l %d0, (32,%a0)
+; ATOMIC-NEXT:    move.l #1, (32,%a0)
 ; ATOMIC-NEXT:    rts
 start:
   %1 = getelementptr inbounds i32, ptr %a, i32 8
@@ -690,16 +688,14 @@ exit:                                              ; preds = %start
 define void @test0() nounwind {
 ; NO-ATOMIC-LABEL: test0:
 ; NO-ATOMIC:       ; %bb.0: ; %entry
-; NO-ATOMIC-NEXT:    moveq #0, %d0
 ; NO-ATOMIC-NEXT:    lea (dst,%pc), %a0
-; NO-ATOMIC-NEXT:    move.l %d0, (%a0)
+; NO-ATOMIC-NEXT:    clr.l (%a0)
 ; NO-ATOMIC-NEXT:    rts
 ;
 ; ATOMIC-LABEL: test0:
 ; ATOMIC:       ; %bb.0: ; %entry
-; ATOMIC-NEXT:    moveq #0, %d0
 ; ATOMIC-NEXT:    lea (dst,%pc), %a0
-; ATOMIC-NEXT:    move.l %d0, (%a0)
+; ATOMIC-NEXT:    clr.l (%a0)
 ; ATOMIC-NEXT:    rts
 entry:
     store atomic i32 0, ptr @dst unordered, align 4
