@@ -457,11 +457,13 @@ bool M68kOperand::isAddr() const {
 }
 // TODO: Maybe we can also store the size of OuterDisp
 // in Size?
+// A branch displacement. The byte form cannot hold 0 or -1: a byte of $00
+// says that a word displacement follows, and $FF a long one (on the 68020).
 template <unsigned N> bool M68kOperand::isAddrN() const {
   if (isAddr()) {
     int64_t Res;
     if (MemOp.OuterDisp->evaluateAsAbsolute(Res))
-      return isInt<N>(Res);
+      return isInt<N>(Res) && (N != 8 || (Res != 0 && Res != -1));
     return true;
   }
   return false;
