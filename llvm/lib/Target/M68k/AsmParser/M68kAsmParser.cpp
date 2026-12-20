@@ -823,9 +823,8 @@ bool M68kAsmParser::parseRegisterName(MCRegister &RegNo, SMLoc Loc,
                   .Cases({"fps", "fpsr"}, M68k::FPS)
                   .Cases({"fpi", "fpiar"}, M68k::FPIAR)
                   .Default(M68k::NoRegister);
-      assert(RegNo != M68k::NoRegister &&
-             "Unrecognized FP control register name");
-      return true;
+      // Any other name starting with "fp" (%fpx, %fp8) is not a register.
+      return RegNo != M68k::NoRegister;
     }
   }
 
