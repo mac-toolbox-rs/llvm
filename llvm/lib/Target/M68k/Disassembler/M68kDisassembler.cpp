@@ -151,6 +151,20 @@ static DecodeStatus DecodeScale(MCInst &Inst, uint64_t Imm, uint64_t Address,
   return DecodeStatus::Success;
 }
 
+// The top 5 bits of a brief extension word: D/A and the register number, then
+// W/L, clear for a word index, which is the register's low word (WDn, WAn).
+static DecodeStatus DecodeBriefIndex(MCInst &Inst, uint64_t Imm,
+                                     uint64_t Address,
+                                     const MCDisassembler *Decoder) {
+  assert(isUInt<5>(Imm));
+  MCRegister Reg = RegisterDecode[Imm >> 1];
+  if (!(Imm & 1))
+    Reg = Decoder->getContext().getRegisterInfo()->getSubReg(
+        Reg, M68k::MxSubRegIndex16Lo);
+  Inst.addOperand(MCOperand::createReg(Reg));
+  return DecodeStatus::Success;
+}
+
 static DecodeStatus DecodeIndexRegister(MCInst &Inst, uint64_t IndexReg,
                                         uint64_t Address, const void *Decoder) {
   // 4 bits actual RegNo + 1 bit index suppress

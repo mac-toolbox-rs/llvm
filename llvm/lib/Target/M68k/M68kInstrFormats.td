@@ -74,14 +74,13 @@ class MxEncMemOp {
   dag Supplement = (ascend);
 }
 
-class MxEncBriefExt<string reg_opnd, string disp_opnd,
-                    bit size_w_l = false, int scale = 1,
+class MxEncBriefExt<string reg_opnd, string disp_opnd, int scale = 1,
                     string disp_encoder = ""> {
   dag Value = (descend
-    // D/A + REGISTER
-    (operand "$"#reg_opnd, 4),
-    // W/L
-    size_w_l,
+    // D/A + REGISTER + W/L: the size is that of the index register, %dN or
+    // %dN.w (the low word, WDn).
+    (operand "$"#reg_opnd, 5, (encoder "encodeBriefIndex"),
+             (decoder "DecodeBriefIndex")),
     // SCALE
     !cond(
       !eq(scale, 1) : 0b00,
@@ -145,7 +144,7 @@ class MxEncAddrMode_k<string opnd_name> : MxEncMemOp {
                     /*REGISTER*/0b011);
 
   let Supplement = MxEncBriefExt<opnd_name#".index", opnd_name#".disp",
-                                 /*W/L*/true, /*SCALE*/1,
+                                 /*SCALE*/1,
                                  "encodePCRelImm<8>">.Value;
 }
 
@@ -172,7 +171,7 @@ class MxEncAddrMode_f<string opnd_name> : MxEncMemOp {
                      /*REGISTER*/(operand "$"#opnd_name#".reg", 3));
 
   let Supplement = MxEncBriefExt<opnd_name#".index", opnd_name#".disp",
-                                 /*W/L*/true, /*SCALE*/1,
+                                 /*SCALE*/1,
                                  "encodeRelocImm<8>">.Value;
 }
 

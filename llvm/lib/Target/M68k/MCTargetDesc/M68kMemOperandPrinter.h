@@ -23,6 +23,14 @@ namespace llvm {
 template <class Derived, typename InstTy> class M68kMemOperandPrinter {
   Derived &impl() { return *static_cast<Derived *>(this); }
 
+  // The index register of a brief extension word: %dN for a long index,
+  // %dN.W for a word one (the register's low word).
+  void printBriefIndex(const InstTy *MI, unsigned OpNum, raw_ostream &O) {
+    impl().printOperand(MI, OpNum, O);
+    if (M68kII::isWordRegister(MI->getOperand(OpNum).getReg()))
+      O << ".W";
+  }
+
 protected:
   void printARIMem(const InstTy *MI, unsigned OpNum, raw_ostream &O) {
     O << '(';
@@ -56,7 +64,7 @@ protected:
     O << ',';
     impl().printOperand(MI, OpNum + M68k::MemBase, O);
     O << ',';
-    impl().printOperand(MI, OpNum + M68k::MemIndex, O);
+    printBriefIndex(MI, OpNum + M68k::MemIndex, O);
     O << ')';
   }
 
@@ -72,7 +80,7 @@ protected:
     O << '(';
     impl().printDisp(MI, OpNum + M68k::PCRelDisp, O);
     O << ",%pc,";
-    impl().printOperand(MI, OpNum + M68k::PCRelIndex, O);
+    printBriefIndex(MI, OpNum + M68k::PCRelIndex, O);
     O << ')';
   }
 

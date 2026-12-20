@@ -76,6 +76,10 @@ class M68kMCCodeEmitter : public MCCodeEmitter {
                            APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
                            const MCSubtargetInfo &STI) const;
 
+  void encodeBriefIndex(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
+                        APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
+                        const MCSubtargetInfo &STI) const;
+
 public:
   M68kMCCodeEmitter(const MCInstrInfo &mcii, MCContext &ctx)
       : MCII(mcii), Ctx(ctx) {}
@@ -227,6 +231,24 @@ void M68kMCCodeEmitter::encodeScale(const MCInst &MI, unsigned OpIdx,
   assert(ScaleImm >= 1 && ScaleImm <= 8 && isPowerOf2_64(ScaleImm));
   Value.clearAllBits();
   Value |= Log2_64(ScaleImm);
+}
+
+void M68kMCCodeEmitter::encodeBriefIndex(const MCInst &MI, unsigned OpIdx,
+                                         unsigned InsertPos, APInt &Value,
+                                         SmallVectorImpl<MCFixup> &Fixups,
+                                         const MCSubtargetInfo &STI) const {
+  // The top 5 bits of a brief extension word: D/A, the register number, and
+  // W/L, set for a 32-bit index register and clear for a 16-bit one.
+  MCRegister Reg = MI.getOperand(OpIdx).getReg();
+  const MCRegisterInfo *RI = Ctx.getRegisterInfo();
+  bool IsWord = RI->getRegClass(M68k::XR16RegClassID).contains(Reg);
+  assert((IsWord || RI->getRegClass(M68k::XR32RegClassID).contains(Reg)) &&
+         "index register must be a data or address register");
+  unsigned DAReg = RI->getEncodingValue(Reg);
+  if (M68kII::isAddressRegister(Reg))
+    DAReg |= 0b1000;
+  Value.clearAllBits();
+  Value |= (DAReg << 1) | (IsWord ? 0 : 1);
 }
 
 void M68kMCCodeEmitter::encodeIndexSuppress(const MCInst &MI, unsigned OpIdx,
