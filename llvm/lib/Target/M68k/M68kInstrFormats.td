@@ -187,8 +187,11 @@ class MxEncAddrMode_i<string opnd_name, int size> : MxEncMemOp {
   // Immediate
   let Supplement =
     !cond(
-      !eq(size, 8)  : (descend 0b00000000, (operand "$"#opnd_name, 8,
-	                   (encoder "encodeRelocImm<8>"))),
+      // The byte is the low half of a word. The assembler clears the high
+      // half; GNU as fills it with the sign, and the CPU ignores it.
+      !eq(size, 8)  : (operand "$"#opnd_name, 16,
+                           (encoder "encodeImm8Word"),
+                           (decoder "DecodeImm8Word")),
       !eq(size, 16) : (operand "$"#opnd_name, 16,
                            (encoder "encodeRelocImm<16>")),
       !eq(size, 32) : (operand "$"#opnd_name, 32,

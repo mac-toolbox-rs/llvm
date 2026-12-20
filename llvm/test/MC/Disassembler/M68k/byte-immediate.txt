@@ -1,0 +1,16 @@
+# RUN: llvm-mc -disassemble -triple m68k %s 2>&1 | FileCheck %s --implicit-check-not=warning
+
+# A byte immediate is the low half of its extension word, and the CPU ignores
+# the high half. GNU as fills it with the sign of the byte (`ori.b #-1,%ccr` is
+# 003C FFFF), which the disassembler took as an invalid encoding.
+
+# CHECK: ori.b #255, %ccr
+0x00 0x3c 0xff 0xff
+# CHECK-NEXT: ori.b #255, %ccr
+0x00 0x3c 0x00 0xff
+# CHECK-NEXT: move.b #128, %d0
+0x10 0x3c 0xff 0x80
+# CHECK-NEXT: cmpi.b #254, %d1
+0x0c 0x01 0xff 0xfe
+# CHECK-NEXT: eori.b #1, %ccr
+0x0a 0x3c 0x12 0x01

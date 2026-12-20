@@ -136,6 +136,15 @@ static DecodeStatus DecodeImm32(MCInst &Inst, uint64_t Imm, uint64_t Address,
   return DecodeStatus::Success;
 }
 
+// A byte immediate: the low half of its extension word. The high half is
+// ignored, as by the CPU; GNU as fills it with the sign of the byte.
+static DecodeStatus DecodeImm8Word(MCInst &Inst, uint64_t Imm, uint64_t Address,
+                                   const void *Decoder) {
+  assert(isUInt<16>(Imm));
+  Inst.addOperand(MCOperand::createImm(Imm & 0xff));
+  return DecodeStatus::Success;
+}
+
 // A signed field: a displacement, or the data of moveq.
 template <unsigned N>
 static DecodeStatus DecodeSImm(MCInst &Inst, uint64_t Imm, uint64_t Address,
