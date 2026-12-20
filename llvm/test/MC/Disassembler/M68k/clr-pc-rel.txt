@@ -1,0 +1,17 @@
+# RUN: llvm-mc -disassemble -triple m68k %s 2>%t.err | FileCheck %s
+# RUN: FileCheck %s --check-prefix=ERR < %t.err
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68040 %s 2>%t.err \
+# RUN:   | FileCheck %s
+# RUN: FileCheck %s --check-prefix=ERR < %t.err
+
+# clr takes no PC-relative destination on any CPU; 427A and 427B were
+# decoded as clr.w (d16,PC) and clr.w (d8,PC,Xn).
+
+# CHECK: clr.w (8,%a2)
+0x42 0x6a 0x00 0x08
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x42 0x7a
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x42 0xbb
+# CHECK-NEXT: clr.l %d0
+0x42 0x80
