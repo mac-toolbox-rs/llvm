@@ -153,6 +153,7 @@ public:
 
   // Reg
   bool isReg() const override;
+  bool isGPReg() const;
   bool isAReg() const;
   bool isDReg() const;
   bool isFPDReg() const;
@@ -554,6 +555,7 @@ static inline bool checkRegisterClass(unsigned RegNo, bool Data, bool Address,
 
   case M68k::SR:
   case M68k::CCR:
+  case M68k::PC:
     return false;
 
   case M68k::FP0:
@@ -575,6 +577,12 @@ static inline bool checkRegisterClass(unsigned RegNo, bool Data, bool Address,
     llvm_unreachable("unexpected register type");
     return false;
   }
+}
+
+bool M68kOperand::isGPReg() const {
+  return isReg() && checkRegisterClass(getReg(),
+                                       /*Data=*/true,
+                                       /*Address=*/true, /*SP=*/true);
 }
 
 bool M68kOperand::isAReg() const {

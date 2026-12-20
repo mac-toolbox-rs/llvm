@@ -215,7 +215,13 @@ class MxOpClass<string name,
   let SuperClasses = superClasses;
 }
 
-def MxRegClass : MxOpClass<"Reg">;
+// A data or address register. Its predicate must not be isReg(), which also
+// takes SR, CCR, PC and the FP registers: an operand of this class is encoded
+// as a register number, and those registers have none, so they would be
+// silently encoded as %d0.
+def MxRegClass : MxOpClass<"Reg"> {
+  let PredicateMethod = "isGPReg";
+}
 // Splitting asm register class to avoid ambiguous on operands'
 // MatchClassKind. For instance, without this separation,
 // both ADD32dd and ADD32dr has {MCK_RegClass, MCK_RegClass} for
