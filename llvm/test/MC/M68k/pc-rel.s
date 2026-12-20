@@ -1,4 +1,4 @@
-; RUN: llvm-mc -triple=m68k -show-encoding %s | FileCheck %s
+; RUN: llvm-mc -triple=m68k -mcpu=M68020 -show-encoding %s | FileCheck %s
 
         ; A fixup whose size is multiple of a word.
 	; CHECK:      cmpi.l  #87, (.LBB0_1,%pc)

@@ -1,4 +1,4 @@
-; RUN: llvm-mc -triple=m68k -show-encoding %s | FileCheck %s
+; RUN: llvm-mc -triple=m68k -mcpu=M68020 -show-encoding %s | FileCheck %s
 
 ; CHECK:      cmpi.b  #0, (-1,%pc,%d1)
 ; CHECK-SAME: encoding: [0x0c,0x3b,0x00,0x00,0x18,0xff]
