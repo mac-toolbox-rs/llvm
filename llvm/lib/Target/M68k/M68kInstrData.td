@@ -284,7 +284,7 @@ def : Pat<(store   MxType32.BPat :$src, MxType32.JPat :$dst),
 
 // No pattern, as all immediate -> register moves are matched to the MOVI pseudo
 let Defs = [CCR] in
-def MOVQ : MxInst<(outs MxDRD32:$dst), (ins Mxi8imm:$imm),
+def MOVQ : MxInst<(outs MxDRD32:$dst), (ins Mxi8simm:$imm),
                   "moveq\t$imm, $dst",
                   [(null_frag)]> {
   let Inst = (descend 0b0111, (operand "$dst", 3), 0b0, (operand "$imm", 8));
