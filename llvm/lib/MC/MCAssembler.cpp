@@ -35,6 +35,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include <cassert>
 #include <cstdint>
+#include <numeric>
 #include <tuple>
 #include <utility>
 
@@ -820,8 +821,14 @@ void MCAssembler::relaxAlign(MCFragment &F) {
   bool AlignFixup = false;
   if (F.hasAlignEmitNops()) {
     AlignFixup = getBackend().relaxAlign(F, Size);
-    if (!AlignFixup)
-      while (Size % getBackend().getMinimumNopSize())
+    // Growing the padding by whole alignment steps can reach a multiple of the
+    // minimum nop size only if the gap is a multiple of the greatest common
+    // divisor of the two; an odd gap left by data in a code section never is,
+    // so leave such a gap to the backend's writeNopData.
+    unsigned MinNopSize = getBackend().getMinimumNopSize();
+    if (!AlignFixup &&
+        Size % std::gcd<uint64_t>(MinNopSize, F.getAlignment().value()) == 0)
+      while (Size % MinNopSize)
         Size += F.getAlignment().value();
   }
   if (!AlignFixup && Size > F.getAlignMaxBytesToEmit())
