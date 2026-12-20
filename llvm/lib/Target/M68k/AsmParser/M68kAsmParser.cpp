@@ -443,6 +443,16 @@ void M68kOperand::addAddrOperands(MCInst &Inst, unsigned N) const {
   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
 }
 
+// A displacement that is a constant must fit its field, which would otherwise
+// silently hold its low bits: (32768,%a0) would be (-32768,%a0). One that is
+// not known yet is checked when its fixup is applied.
+template <unsigned N> static bool isDispInRange(const MCExpr *Disp) {
+  int64_t Value;
+  if (!Disp->evaluateAsAbsolute(Value))
+    return true;
+  return isInt<N>(Value);
+}
+
 // ARI
 bool M68kOperand::isARI() const {
   return isMemOp() && MemOp.Op == M68kMemOp::Kind::RegIndirect &&
@@ -455,7 +465,8 @@ void M68kOperand::addARIOperands(MCInst &Inst, unsigned N) const {
 // ARID
 bool M68kOperand::isARID() const {
   return isMemOp() && MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacement &&
-         M68k::AR32RegClass.contains(MemOp.OuterReg);
+         M68k::AR32RegClass.contains(MemOp.OuterReg) &&
+         isDispInRange<16>(MemOp.OuterDisp);
 }
 void M68kOperand::addARIDOperands(MCInst &Inst, unsigned N) const {
   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
@@ -474,7 +485,8 @@ bool M68kOperand::isARII() const {
   return isMemOp() &&
          MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex &&
          M68k::AR32RegClass.contains(MemOp.OuterReg) && MemOp.Scale == 1 &&
-         isBriefIndexRegister(MemOp.InnerReg);
+         isBriefIndexRegister(MemOp.InnerReg) &&
+         isDispInRange<8>(MemOp.OuterDisp);
 }
 void M68kOperand::addARIIOperands(MCInst &Inst, unsigned N) const {
   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
@@ -503,7 +515,8 @@ void M68kOperand::addARIPIOperands(MCInst &Inst, unsigned N) const {
 // PCD
 bool M68kOperand::isPCD() const {
   return isMemOp() && MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacement &&
-         MemOp.OuterReg == M68k::PC && !MemOp.AtLeast68020;
+         MemOp.OuterReg == M68k::PC && !MemOp.AtLeast68020 &&
+         isDispInRange<16>(MemOp.OuterDisp);
 }
 void M68kOperand::addPCDOperands(MCInst &Inst, unsigned N) const {
   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
@@ -514,7 +527,8 @@ bool M68kOperand::isPCI() const {
   return isMemOp() &&
          MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex &&
          MemOp.OuterReg == M68k::PC && MemOp.Scale == 1 &&
-         !MemOp.AtLeast68020 && isBriefIndexRegister(MemOp.InnerReg);
+         !MemOp.AtLeast68020 && isBriefIndexRegister(MemOp.InnerReg) &&
+         isDispInRange<8>(MemOp.OuterDisp);
 }
 void M68kOperand::addPCIOperands(MCInst &Inst, unsigned N) const {
   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
