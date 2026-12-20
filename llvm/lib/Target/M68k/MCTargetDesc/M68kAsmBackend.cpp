@@ -78,6 +78,7 @@ MCFixupKindInfo M68kAsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
   const static MCFixupKindInfo Infos[M68k::NumTargetFixupKinds] = {
       // name                offset  bits  flags
       {"fixup_M68k_SData8", 0, 8, 0},
+      {"fixup_M68k_SData16", 0, 16, 0},
   };
   if (Kind < FirstTargetFixupKind)
     return MCAsmBackend::getFixupKindInfo(Kind);
@@ -103,9 +104,10 @@ void M68kAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   int64_t SValue = static_cast<int64_t>(Value);
   unsigned Bits = Size * 8;
   // So must a value of a field that the CPU sign-extends: a displacement of
-  // 200 in (d8,An,Xn) would go backwards.
+  // 200 in (d8,An,Xn), or of 40000 in (d16,An), would go backwards.
   bool Signed = (IsResolved && Fixup.isPCRel()) ||
-                Fixup.getKind() == M68k::fixup_M68k_SData8;
+                Fixup.getKind() == M68k::fixup_M68k_SData8 ||
+                Fixup.getKind() == M68k::fixup_M68k_SData16;
   bool Fits = Signed ? isIntN(Bits, SValue)
                      : isIntN(Bits, SValue) || isUIntN(Bits, Value);
   if (!Fits) {

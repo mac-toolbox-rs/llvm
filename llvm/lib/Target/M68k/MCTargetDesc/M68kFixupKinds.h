@@ -23,6 +23,10 @@ enum Fixups {
   // of a brief extension word. Its relocation is the same as FK_Data_1's, but
   // a value resolved by the assembler must fit as a signed byte.
   fixup_M68k_SData8 = FirstTargetFixupKind,
+  // A word that the CPU sign-extends: the displacement of (d16,An). Its
+  // relocation is the same as FK_Data_2's, but a value resolved by the
+  // assembler must fit as a signed word.
+  fixup_M68k_SData16,
 
   LastTargetFixupKind,
   NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind
@@ -35,6 +39,7 @@ static inline unsigned getFixupKindLog2Size(unsigned Kind) {
   case M68k::fixup_M68k_SData8:
     return 0;
   case FK_Data_2:
+  case M68k::fixup_M68k_SData16:
     return 1;
   case FK_Data_4:
     return 2;
