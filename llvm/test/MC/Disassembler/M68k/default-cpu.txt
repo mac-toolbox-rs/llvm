@@ -1,0 +1,7 @@
+# With no CPU named, the disassembler decodes for the 68000.
+# RUN: llvm-mc -disassemble -triple m68k %s | FileCheck %s
+
+# CHECK: move.w %sr, %d1
+0x40 0xc1
+# CHECK: move.w %sr, (%a0)
+0x40 0xd0

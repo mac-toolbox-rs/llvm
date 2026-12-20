@@ -64,6 +64,12 @@ static MCRegisterInfo *createM68kMCRegisterInfo(const Triple &TT) {
 
 static MCSubtargetInfo *createM68kMCSubtargetInfo(const Triple &TT,
                                                   StringRef CPU, StringRef FS) {
+  // With no CPU named, use the 68000, as M68kSubtarget does. Without this, the
+  // assembler and disassembler would run with no ISA feature at all (clang's
+  // cc1as names no CPU for m68k), and would refuse the instructions that
+  // require the 68000, such as move from SR.
+  if (CPU.empty() || CPU == "generic")
+    CPU = "M68000";
   std::string ArchFS = ParseM68kTriple(TT, CPU);
   if (!FS.empty()) {
     if (!ArchFS.empty()) {
