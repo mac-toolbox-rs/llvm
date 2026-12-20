@@ -1242,10 +1242,7 @@ foreach S = [8, 16, 32] in {
                         MxEncAddrMode_p<"dst">>;
   def CLR#S#f : MxClr_M<MTYPE, !cast<MxOpBundle>("MxOp"#S#"AddrMode_f"),
                         MxEncAddrMode_f<"dst">>;
-  def CLR#S#q : MxClr_M<MTYPE, !cast<MxOpBundle>("MxOp"#S#"AddrMode_q"),
-                        MxEncAddrMode_q<"dst">>;
-  def CLR#S#k : MxClr_M<MTYPE, !cast<MxOpBundle>("MxOp"#S#"AddrMode_k"),
-                        MxEncAddrMode_k<"dst">>;
+  // clr takes no PC-relative destination on any CPU.
 }
 
 // Left shift 16 bits lowers to: swap dn -> clr.w dn. M68kDAGToDAGISel::Select
