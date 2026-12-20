@@ -1,7 +1,7 @@
 # RUN: llvm-mc -disassemble -triple m68k %s | FileCheck %s
 
-# CHECK: btst    %d3, %a0
-0x07 0x08
+# CHECK: btst    %d3, %d0
+0x07 0x00
 
 # CHECK: btst    %d5, -(%a2)
 0x0b 0x22

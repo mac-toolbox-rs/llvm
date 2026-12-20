@@ -49,22 +49,33 @@ static DecodeStatus DecodeRegisterClass(MCInst &Inst, uint64_t RegNo,
   return DecodeStatus::Success;
 }
 
+// A data register. Many instructions encode one in a 4-bit field, the
+// register number with the D/A bit above it (mode 000 or 001 of an effective
+// address), and a set D/A bit names an address register, which they do not
+// take: `not.w %a0`, `seq %a0` (the first word of dbeq), `cmp.b %a0, %d0`.
+static DecodeStatus DecodeDataRegister(MCInst &Inst, uint64_t RegNo,
+                                       uint64_t Address, const void *Decoder) {
+  if (RegNo >= 8)
+    return DecodeStatus::Fail;
+  return DecodeRegisterClass(Inst, RegNo, Address, Decoder);
+}
+
 static DecodeStatus DecodeDR32RegisterClass(MCInst &Inst, uint64_t RegNo,
                                             uint64_t Address,
                                             const void *Decoder) {
-  return DecodeRegisterClass(Inst, RegNo, Address, Decoder);
+  return DecodeDataRegister(Inst, RegNo, Address, Decoder);
 }
 
 static DecodeStatus DecodeDR16RegisterClass(MCInst &Inst, uint64_t RegNo,
                                             uint64_t Address,
                                             const void *Decoder) {
-  return DecodeRegisterClass(Inst, RegNo, Address, Decoder);
+  return DecodeDataRegister(Inst, RegNo, Address, Decoder);
 }
 
 static DecodeStatus DecodeDR8RegisterClass(MCInst &Inst, uint64_t RegNo,
                                            uint64_t Address,
                                            const void *Decoder) {
-  return DecodeRegisterClass(Inst, RegNo, Address, Decoder);
+  return DecodeDataRegister(Inst, RegNo, Address, Decoder);
 }
 
 static DecodeStatus DecodeAR32RegisterClass(MCInst &Inst, uint64_t RegNo,
