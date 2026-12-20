@@ -252,6 +252,10 @@ void M68kMCCodeEmitter::getMachineOpValue(const MCInst &MI, const MCOperand &Op,
     // NoReg means that we're ignoring it.
     if (!Reg.isValid())
       return;
+    // SR, CCR and PC have no register number: an instruction that names one
+    // implies it in its opcode. Encoding one here would silently name %d0.
+    assert(Reg != M68k::SR && Reg != M68k::CCR && Reg != M68k::PC &&
+           "special register in a register field");
     const auto *RI = Ctx.getRegisterInfo();
     Value |= RI->getEncodingValue(Reg);
     // Setup the D/A bit
