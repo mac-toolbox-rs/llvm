@@ -1,8 +1,13 @@
-# RUN: llvm-mc -disassemble -triple m68k %s | FileCheck %s
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68010 %s | FileCheck %s
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68000 %s 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=M68000
+
+# bkpt is new in the 68010; on the 68000 its opcode is not an instruction.
 
 # CHECK: trap #13
 0x4e 0x4d
 # CHECK: bkpt #7
+# M68000: [[#@LINE+1]]:1: warning: invalid instruction encoding
 0x48 0x4f
 # CHECK: trapv
 0x4e 0x76
