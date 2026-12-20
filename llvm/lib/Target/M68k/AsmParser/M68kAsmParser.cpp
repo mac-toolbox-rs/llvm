@@ -908,6 +908,8 @@ bool M68kAsmParser::isExpr() {
   switch (Parser.getTok().getKind()) {
   case AsmToken::Identifier:
   case AsmToken::Integer:
+  // The location counter, as in `bra .+4`.
+  case AsmToken::Dot:
     return true;
   case AsmToken::Minus: {
     AsmToken::TokenKind Next = getLexer().peekTok().getKind();
