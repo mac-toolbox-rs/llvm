@@ -94,6 +94,11 @@ public:
   void determineCalleeSaves(MachineFunction &MF, BitVector &SavedRegs,
                             RegScavenger *RS = nullptr) const override;
 
+  /// A frame of more than 32 KB may need a register to form an address, and a
+  /// slot near the frame or stack pointer to free one.
+  void processFunctionBeforeFrameFinalized(
+      MachineFunction &MF, RegScavenger *RS = nullptr) const override;
+
   /// Allows target to override spill slot assignment logic.  If implemented,
   /// assignCalleeSavedSpillSlots() should assign frame slots to all CSI
   /// entries and return true.  If this method returns false, spill slots will

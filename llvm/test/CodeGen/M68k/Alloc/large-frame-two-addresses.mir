@@ -1,0 +1,32 @@
+# RUN: llc -mtriple=m68k -mcpu=M68000 -run-pass=prolog-epilog -verify-machineinstrs %s -o - | FileCheck %s
+
+# Both addresses of a memory-to-memory move can be out of reach of the 16-bit
+# displacement in a frame of more than 32 KB. With every address register in
+# use, each of the two registers that the addresses are formed in needs an
+# emergency spill slot. With only one slot the compiler stopped: "Cannot
+# scavenge register without an emergency spill slot!".
+
+---
+name: far_to_far
+tracksRegLiveness: true
+stack:
+  - { id: 0, size: 40000, alignment: 4 }
+  - { id: 1, size: 40000, alignment: 4 }
+  - { id: 2, size: 40000, alignment: 4 }
+body: |
+  bb.0:
+    liveins: $a0, $a1, $a2, $a3, $a4, $a5, $a6
+
+    ; CHECK-LABEL: name: far_to_far
+    ; CHECK:      MOVM32pm_P [[SLOT0:[0-9]+]], $sp, killed $[[DST:a[0-6]]]
+    ; CHECK-NEXT: $[[DST]] = MOVA32aa_KeepCCR $sp
+    ; CHECK-NEXT: $[[DST]] = ADDA32ai_KeepCCR killed $[[DST]], 80008
+    ; CHECK-NEXT: MOVM32pm_P [[SLOT1:[0-9]+]], $sp, killed $[[SRC:a[0-6]]]
+    ; CHECK-NEXT: $[[SRC]] = MOVA32aa_KeepCCR $sp
+    ; CHECK-NEXT: $[[SRC]] = ADDA32ai_KeepCCR killed $[[SRC]], 40008
+    ; CHECK-NEXT: MOV32pp 0, killed $[[DST]], 0, killed $[[SRC]], implicit-def dead $ccr
+    ; CHECK-NEXT: $[[SRC]] = MOVM32mp_P [[SLOT1]], $sp
+    ; CHECK-NEXT: $[[DST]] = MOVM32mp_P [[SLOT0]], $sp
+    MOV32pp 0, %stack.0, 0, %stack.1, implicit-def dead $ccr
+    RTS implicit $a0, implicit $a1, implicit $a2, implicit $a3, implicit $a4, implicit $a5, implicit $a6
+...

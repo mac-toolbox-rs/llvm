@@ -20,7 +20,9 @@
 #include "MCTargetDesc/M68kMCTargetDesc.h"
 
 #include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Type.h"
 #include "llvm/Support/Debug.h"
@@ -204,6 +206,23 @@ BitVector M68kRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   return Reserved;
 }
 
+// The width of the displacement at operand DispIdx of MI: 8 bits in
+// (d8,An,Xn), whose memory operand has three parts, and 16 in (d16,An).
+static unsigned getFrameIndexDispBits(const MachineInstr &MI,
+                                      unsigned DispIdx) {
+  unsigned Opc = MI.getOpcode();
+  for (unsigned L = 0, Idx = 0; Idx <= DispIdx && Idx < MI.getNumOperands();
+       ++L) {
+    unsigned Size = M68k::getLogicalOperandSize(Opc, L);
+    if (Idx == DispIdx)
+      return Size == 3 ? 8 : 16;
+    if (!Size)
+      break;
+    Idx += Size;
+  }
+  return 16;
+}
+
 bool M68kRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
                                            int SPAdj, unsigned FIOperandNum,
                                            RegScavenger *RS) const {
@@ -249,13 +268,76 @@ bool M68kRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   if (BasePtr == StackPtr)
     FIOffset += SPAdj;
 
-  Disp.ChangeToImmediate(FIOffset + Imm);
+  int64_t Offset = FIOffset + Imm;
+  if (isIntN(getFrameIndexDispBits(MI, FIOperandNum - 1), Offset)) {
+    Disp.ChangeToImmediate(Offset);
+    return false;
+  }
+
+  // The offset does not fit the displacement, which would silently keep its
+  // low bits. Form the address in a register, which the register scavenger
+  // allocates, and use it with no displacement. The condition codes can be
+  // live here, between a compare and its branch: MOVEA and ADDA leave them
+  // alone, and the forms used here say so.
+  if (!requiresFrameIndexScavenging(MF))
+    report_fatal_error("M68k: frame offset out of range of its displacement");
+  MachineBasicBlock &MBB = *MI.getParent();
+  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  const DebugLoc &DL = MI.getDebugLoc();
+  // An LEA forms the address in its own destination.
+  if (MI.getOpcode() == M68k::LEA32p) {
+    Register Dst = MI.getOperand(0).getReg();
+    if (Dst != BasePtr)
+      BuildMI(MBB, II, DL, TII.get(M68k::MOVA32aa_KeepCCR), Dst)
+          .addReg(BasePtr);
+    BuildMI(MBB, II, DL, TII.get(M68k::ADDA32ai_KeepCCR), Dst)
+        .addReg(Dst)
+        .addImm(Offset);
+    MI.eraseFromParent();
+    return true;
+  }
+  Register Addr = MF.getRegInfo().createVirtualRegister(&M68k::AR32RegClass);
+  BuildMI(MBB, II, DL, TII.get(M68k::MOVA32aa_KeepCCR), Addr).addReg(BasePtr);
+  BuildMI(MBB, II, DL, TII.get(M68k::ADDA32ai_KeepCCR), Addr)
+      .addReg(Addr, RegState::Kill)
+      .addImm(Offset);
+  Base.ChangeToRegister(Addr, /*isDef=*/false, /*isImp=*/false,
+                        /*isKill=*/true);
+  Disp.ChangeToImmediate(0);
   return false;
 }
 
 bool M68kRegisterInfo::requiresRegisterScavenging(
     const MachineFunction &MF) const {
-  return false;
+  return requiresFrameIndexScavenging(MF);
+}
+
+bool M68kRegisterInfo::requiresFrameIndexScavenging(
+    const MachineFunction &MF) const {
+  // Decide once: the prologue and epilogue inserter asks again after it has
+  // grown the frame, and must get the same answer.
+  std::optional<bool> &LargeFrame =
+      MF.getInfo<M68kMachineFunctionInfo>()->getLargeFrame();
+  if (LargeFrame)
+    return *LargeFrame;
+  // The offsets reach as far as the frame, the callee-saved registers, the
+  // return address and the frame pointer (which the estimate leaves out:
+  // allow 128 bytes for them), and the incoming arguments above. While the
+  // arguments of a call are pushed, they reach the size of those too.
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  int64_t Reach = MFI.estimateStackSize(MF) + 128;
+  const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+  int64_t CallFrame = 0;
+  for (const MachineBasicBlock &MBB : MF)
+    for (const MachineInstr &MI : MBB)
+      if (MI.getOpcode() == TII.getCallFrameSetupOpcode())
+        CallFrame = std::max<int64_t>(CallFrame, TII.getFrameSize(MI));
+  Reach += CallFrame;
+  int64_t Args = 0;
+  for (int I = MFI.getObjectIndexBegin(); I < 0; ++I)
+    Args = std::max(Args, MFI.getObjectOffset(I) + MFI.getObjectSize(I));
+  LargeFrame = !isInt<16>(Reach + Args);
+  return *LargeFrame;
 }
 
 bool M68kRegisterInfo::trackLivenessAfterRegAlloc(

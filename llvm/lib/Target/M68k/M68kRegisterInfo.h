@@ -81,6 +81,10 @@ public:
 
   bool requiresRegisterScavenging(const MachineFunction &MF) const override;
 
+  /// A frame of more than 32 KB has offsets that do not fit the displacement
+  /// of (d16,An): such an address is formed in a scavenged register.
+  bool requiresFrameIndexScavenging(const MachineFunction &MF) const override;
+
   bool trackLivenessAfterRegAlloc(const MachineFunction &MF) const override;
 
   /// FrameIndex represent objects inside a abstract stack. We must replace

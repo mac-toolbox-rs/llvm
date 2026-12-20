@@ -17,6 +17,7 @@
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGenTypes/MachineValueType.h"
+#include <optional>
 
 namespace llvm {
 
@@ -65,6 +66,12 @@ class M68kMachineFunctionInfo : public MachineFunctionInfo {
   /// the stack.
   unsigned ArgumentStackSize = 0;
 
+  /// Whether frame offsets may not fit a 16-bit displacement, so that frame
+  /// index elimination needs scavenged registers. Decided once, after
+  /// register allocation: the frame grows later, as the prologue and
+  /// epilogue inserter queries it.
+  mutable std::optional<bool> LargeFrame;
+
 public:
   explicit M68kMachineFunctionInfo(const Function &F,
                                    const TargetSubtargetInfo *STI) {}
@@ -73,6 +80,8 @@ public:
   clone(BumpPtrAllocator &Allocator, MachineFunction &DestMF,
         const DenseMap<MachineBasicBlock *, MachineBasicBlock *> &Src2DstMBB)
       const override;
+
+  std::optional<bool> &getLargeFrame() const { return LargeFrame; }
 
   bool getRestoreBasePointer() const { return RestoreBasePointerOffset != 0; }
   void setRestoreBasePointer(const MachineFunction *MF);

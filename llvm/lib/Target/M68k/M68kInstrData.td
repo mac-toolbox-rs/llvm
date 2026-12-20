@@ -131,6 +131,15 @@ foreach DST_REG = ["r", "a"] in {
                                  !cast<MxEncMemOp>("MxMoveDstOpEnc_"#DST_REG),
                                  !cast<MxEncMemOp>("MxMoveSrcOpEnc_"#SRC_REG)>>;
 } // foreach DST_REG
+// MOVEA leaves the condition codes alone, but the forms above are modelled as
+// changing them. This one is not: see ADDA32ai_KeepCCR.
+let isCodeGenOnly = 1 in
+def MOVA32aa_KeepCCR
+    : MxMove_RR<MxType32, "a", "a",
+                MxMoveEncoding<MxMoveSize32, MxMoveDstOpEnc_a,
+                               MxMoveSrcOpEnc_a>> {
+  let Defs = []<Register>;
+}
 foreach TYPE = [MxType8, MxType16, MxType32] in
 def MOV # TYPE.Size # dd # TYPE.Postfix
     : MxMove_RR<TYPE, "d", "d",

@@ -314,6 +314,15 @@ defm ADD : MxBiArOp_AF<"adda", MxAdd, 0xD>;
 defm SUB : MxBiArOp_DF<"sub",  MxSub, 0, 0x9, 0x4>;
 defm SUB : MxBiArOp_AF<"suba", MxSub, 0x9>;
 
+// ADDA leaves the condition codes alone, but the forms above are modelled as
+// changing them. This one is not, so that frame index elimination can form an
+// address between an instruction that sets CCR and one that reads it.
+let isCodeGenOnly = 1, Pattern = [(null_frag)] in
+def ADDA32ai_KeepCCR
+    : MxBiArOp_R_RI_xEA<"adda", MxAdd, MxType32a, 0xD> {
+  let Defs = []<Register>;
+}
+
 // This pattern is used to enable the instruction selector to select ADD32ab
 // for global values that are allocated in thread-local storage, i.e.:
 //   t8: i32 = ISD::ADD GLOBAL_OFFSET_TABLE, TargetGlobalTLSAddress:i32<ptr @myvar>
