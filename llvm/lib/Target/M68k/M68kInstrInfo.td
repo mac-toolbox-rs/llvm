@@ -471,6 +471,22 @@ def Mxi16imm : MxOp<i16, MxSize16, "i">;
 def Mxi32imm : MxOp<i32, MxSize32, "i">;
 } // OPERAND_IMMEDIATE
 
+// The count of a shift or rotate by an immediate, 1 to 8. Its 3-bit field
+// holds 8 as 0.
+def MxShiftImm : AsmOperandClass {
+  let Name = "MxShiftImm";
+  let PredicateMethod = "isShiftImm";
+  let RenderMethod = "addImmOperands";
+  let ParserMethod = "parseImm";
+}
+
+let OperandType = "OPERAND_IMMEDIATE", PrintMethod = "printImmediate",
+    ParserMatchClass = MxShiftImm, DecoderMethod = "DecodeShiftImm" in {
+def Mxi8imm_1to8  : MxOp<i8,  MxSize8,  "i">;
+def Mxi16imm_1to8 : MxOp<i16, MxSize16, "i">;
+def Mxi32imm_1to8 : MxOp<i32, MxSize32, "i">;
+}
+
 class MxBrTargetOperand<int N> : Operand<OtherVT> {
   let OperandType = "OPERAND_PCREL";
   let PrintMethod = "printPCRelImm";

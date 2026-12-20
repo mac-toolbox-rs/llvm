@@ -183,6 +183,8 @@ public:
   bool isTrapImm() const;
   // Imm for BKPT instruction
   bool isBkptImm() const;
+  // Imm for the count of a shift or rotate
+  bool isShiftImm() const;
 
   // MoveMask
   bool isMoveMask() const;
@@ -385,6 +387,14 @@ bool M68kOperand::isBkptImm() const {
     return false;
 
   return isUInt<3>(Value);
+}
+
+bool M68kOperand::isShiftImm() const {
+  int64_t Value;
+  if (!isImm() || !Expr->evaluateAsAbsolute(Value))
+    return false;
+
+  return Value >= 1 && Value <= 8;
 }
 
 // MoveMask
