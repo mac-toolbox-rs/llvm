@@ -52,7 +52,8 @@ class MxBITEnc_R<bits<3> opmode, MxEncMemOp dst_enc, string bitno_name> {
 class MxBITEnc_I<bits<3> opmode, MxEncMemOp dst_enc, string bitno_name> {
   dag Value = (ascend
     (descend 0b0000100, opmode, dst_enc.EA),
-    (descend 0b00000000, (operand "$"#bitno_name, 8)),
+    (descend 0b00000000, (operand "$"#bitno_name, 8,
+                                  (encoder "encodeRelocImm<8>"))),
     dst_enc.Supplement
   );
 }
