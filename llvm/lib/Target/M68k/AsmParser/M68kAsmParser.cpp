@@ -195,6 +195,7 @@ public:
   bool isAddr8() const { return isAddrN<8>(); }
   bool isAddr16() const { return isAddrN<16>(); }
   bool isAddr32() const { return isAddrN<32>(); }
+  bool isAbsAddr() const;
   void addAddrOperands(MCInst &Inst, unsigned N) const;
 
   // ARI
@@ -438,6 +439,15 @@ template <unsigned N> bool M68kOperand::isAddrN() const {
     return true;
   }
   return false;
+}
+// An absolute long address: any 32-bit address, 0x8000 and 0xffff8000 alike.
+bool M68kOperand::isAbsAddr() const {
+  if (!isAddr())
+    return false;
+  int64_t Res;
+  if (MemOp.OuterDisp->evaluateAsAbsolute(Res))
+    return isInt<32>(Res) || isUInt<32>(Res);
+  return true;
 }
 void M68kOperand::addAddrOperands(MCInst &Inst, unsigned N) const {
   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
@@ -844,8 +854,10 @@ bool M68kAsmParser::isExpr() {
   case AsmToken::Identifier:
   case AsmToken::Integer:
     return true;
-  case AsmToken::Minus:
-    return getLexer().peekTok().getKind() == AsmToken::Integer;
+  case AsmToken::Minus: {
+    AsmToken::TokenKind Next = getLexer().peekTok().getKind();
+    return Next == AsmToken::Integer || Next == AsmToken::Identifier;
+  }
 
   default:
     return false;
@@ -882,8 +894,11 @@ ParseStatus M68kAsmParser::parseMemOp(OperandVector &Operands) {
     return Result;
 
   // Check for pre-decrement & outer displacement.
+  // A minus is a predecrement only before a parenthesis: -2(%a0) and -2 are
+  // a displacement and an address.
   bool HasDisplacement = false;
-  if (getLexer().is(AsmToken::Minus)) {
+  if (getLexer().is(AsmToken::Minus) &&
+      getLexer().peekTok().is(AsmToken::LParen)) {
     IsPD = true;
     Parser.Lex();
   } else if (isExpr()) {
