@@ -154,6 +154,8 @@ public:
   // Reg
   bool isReg() const override;
   bool isGPReg() const;
+  bool isCCR() const { return isReg() && getReg() == M68k::CCR; }
+  bool isSR() const { return isReg() && getReg() == M68k::SR; }
   bool isAReg() const;
   bool isDReg() const;
   bool isFPDReg() const;

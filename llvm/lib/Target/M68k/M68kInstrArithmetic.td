@@ -389,6 +389,59 @@ multiclass MxBiArOp_DF_EAd<string MN, SDNode NODE, bits<4> CMD, bits<4> CMDI> {
 
 defm XOR : MxBiArOp_DF_EAd<"eor", MxXor, 0xB, 0xA>;
 
+//===----------------------------------------------------------------------===//
+// ORI/ANDI/EORI to CCR and to SR
+//===----------------------------------------------------------------------===//
+
+/// ------------------------------------------------------
+///  F  E  D  C  B  A  9  8 | 7  6 | 5  4  3  2  1  0
+/// ------------------------------------------------------
+///  0  0  0  0 |    CMD    | SIZE |  1  1  1  1  0  0
+/// ------------------------------------------------------
+///              8-BIT BYTE DATA (CCR) / 16-BIT WORD DATA (SR)
+/// ------------------------------------------------------
+/// All three are on every 68000-family CPU; those to SR are privileged.
+let hasSideEffects = 1 in {
+class MxLogicOpToCCR<string MN, bits<4> CMD>
+    : MxInst<(outs MxCCR:$dst), (ins Mxi8imm:$opd), MN#".b\t$opd, $dst", []> {
+  let Uses = [CCR];
+  let Inst = (ascend
+    (descend 0b0000, CMD, MxEncSize8.Value, 0b111100),
+    MxEncAddrMode_i<"opd", 8>.Supplement
+  );
+}
+
+class MxLogicOpToSR<string MN, bits<4> CMD>
+    : MxInst<(outs MxSR:$dst), (ins Mxi16imm:$opd), MN#".w\t$opd, $dst", []> {
+  let Uses = [SR];
+  let Inst = (ascend
+    (descend 0b0000, CMD, MxEncSize16.Value, 0b111100),
+    MxEncAddrMode_i<"opd", 16>.Supplement
+  );
+}
+} // hasSideEffects
+
+multiclass MxLogicOpToSpecialReg<string MN, bits<4> CMD> {
+  def NAME#"8ci"  : MxLogicOpToCCR<MN#"i", CMD>;
+  def NAME#"16si" : MxLogicOpToSR<MN#"i", CMD>;
+
+  defvar ToCCR = !cast<Instruction>(NAME#"8ci");
+  defvar ToSR  = !cast<Instruction>(NAME#"16si");
+
+  // The register gives the size, so it may be left off, and GNU as also
+  // takes the mnemonic without the i.
+  foreach M = [MN#"i", MN] in {
+    def : InstAlias<M#"\t$opd, $dst", (ToCCR MxCCR:$dst, Mxi8imm:$opd),  0>;
+    def : InstAlias<M#"\t$opd, $dst", (ToSR  MxSR:$dst,  Mxi16imm:$opd), 0>;
+  }
+  def : InstAlias<MN#".b\t$opd, $dst", (ToCCR MxCCR:$dst, Mxi8imm:$opd),  0>;
+  def : InstAlias<MN#".w\t$opd, $dst", (ToSR  MxSR:$dst,  Mxi16imm:$opd), 0>;
+}
+
+defm ORI  : MxLogicOpToSpecialReg<"or",  0x0>;
+defm ANDI : MxLogicOpToSpecialReg<"and", 0x2>;
+defm EORI : MxLogicOpToSpecialReg<"eor", 0xA>;
+
 
 //===----------------------------------------------------------------------===//
 // CMP

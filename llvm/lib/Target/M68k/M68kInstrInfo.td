@@ -285,6 +285,15 @@ foreach size = [16, 32] in {
 } // foreach size
 } // let ParserMatchClass
 
+// CONDITION CODE AND STATUS REGISTERS, for instructions whose other operands
+// give the assembler no parser for a register operand at that position.
+let RenderMethod = "addRegOperands" in {
+  def MxCCRClass : MxOpClass<"CCR">;
+  def MxSRClass  : MxOpClass<"SR">;
+}
+def MxCCR : RegisterOperand<CCRC> { let ParserMatchClass = MxCCRClass; }
+def MxSR  : RegisterOperand<SRC>  { let ParserMatchClass = MxSRClass; }
+
 // FLOATING POINT DATA REGISTER.
 let ParserMatchClass = MxFPDRegClass in {
   def MxFPR32 : MxRegOp<f32, FPDR32, MxSizeF32, "fp">;
