@@ -154,6 +154,13 @@ class MxJMPAbs<MxOperand LOCOp, MxEncMemOp DST_ENC>
 
 def JMP32b : MxJMPAbs<MxAL32, MxEncAddrMode_abs<"dst", true>>;
 
+// The other control modes, which jsr has too, for the assembler.
+def JMP32p : MxJMPAbs<MxARID32,  MxEncAddrMode_p<"dst">>;
+def JMP32f : MxJMPAbs<MxARII32,  MxEncAddrMode_f<"dst">>;
+def JMP32q : MxJMPAbs<MxPCD32,   MxEncAddrMode_q<"dst">>;
+def JMP32k : MxJMPAbs<MxPCI32,   MxEncAddrMode_k<"dst">>;
+def JMP32l : MxJMPAbs<MxPCIBD32, MxEncAddrMode_l<"dst">>;
+
 
 // FIXME Support 16 bit indirect jump.
 // Currently M68k does not allow 16 bit indirect jumps use sext operands
