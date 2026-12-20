@@ -797,6 +797,14 @@ bool M68kAsmParser::parseRegisterName(MCRegister &RegNo, SMLoc Loc,
         return true;
       }
       break;
+
+    case 'f':
+      // The frame pointer, as in GNU as.
+      if (RegisterNameLower[1] == 'p') {
+        RegNo = M68k::A6;
+        return true;
+      }
+      break;
     }
   } else if (StringRef(RegisterNameLower).starts_with("fp") &&
              RegisterNameLower.size() > 2) {
