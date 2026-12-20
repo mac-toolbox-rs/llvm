@@ -1,0 +1,45 @@
+# RUN: llvm-mc -disassemble -triple m68k %s 2>%t.err | FileCheck %s
+# RUN: FileCheck %s --check-prefix=ERR < %t.err
+
+# These instructions take a data register in a 4-bit field (mode 000 of the
+# effective address, or the D/A bit and the register number), and a set D/A
+# bit there names an address register, which they do not take.
+
+# CHECK: not.w %d0
+0x46 0x40
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x46 0x48
+# CHECK-NEXT: neg.l %d7
+0x44 0x87
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x44 0x8f
+# CHECK-NEXT: negx.l %d1
+0x40 0x81
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x40 0x88
+# CHECK-NEXT: clr.w %d2
+0x42 0x42
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x42 0x4a
+# CHECK-NEXT: cmp.b %d1, %d0
+0xb0 0x01
+# cmp.b %a0, %d0: byte operations do not take an address register.
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0xb0 0x08
+# cmp.w %a0, %d0 is valid.
+# CHECK-NEXT: cmp.w %a0, %d0
+0xb0 0x48
+# CHECK-NEXT: seq %d0
+0x57 0xc0
+# 0x57c8 is the first word of dbeq %d0, not seq %a0.
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x57 0xc8
+# CHECK-NEXT: btst %d0, %d1
+0x01 0x01
+# 0x0108 is movep.w (d16,%a0), %d0, not btst %d0, %a0.
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x01 0x08
+# CHECK-NEXT: btst #3, %d1
+0x08 0x01 0x00 0x03
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x08 0x09 0x00 0x03
