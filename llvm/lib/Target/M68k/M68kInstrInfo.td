@@ -356,6 +356,10 @@ foreach size = ["8", "16", "32"] in {
   def MxARIPD # size # _TC : MxMemOp<(ops AR32_TC), ResSize, "e", "printARIPD"#size#"Mem", MxARIPD>;
 } // foreach size
 
+// The displacement of a memory operand, sign-extended when it is decoded.
+def MxDisp8  : Operand<i8>  { let DecoderMethod = "DecodeSImm<8>"; }
+def MxDisp16 : Operand<i16> { let DecoderMethod = "DecodeSImm<16>"; }
+
 // ADDRESS REGISTER INDIRECT WITH DISPLACEMENT. This addressing mode requires one
 // word of extension. The address of the operand is the sum of the address in
 // the address register and the sign-extended 16-bit displacement integer in the
@@ -364,8 +368,8 @@ foreach size = ["8", "16", "32"] in {
 def MxARID        : MxOpClass<"ARID">;
 foreach size = ["8", "16", "32"] in {
   defvar ResSize = !cast<MxSize>("MxSize"#size);
-  def MxARID # size       : MxMemOp<(ops i16imm:$disp, AR32:$reg),    ResSize, "p", "printARID"#size#"Mem", MxARID>;
-  def MxARID # size # _TC : MxMemOp<(ops i16imm:$disp, AR32_TC:$reg), ResSize, "p", "printARID"#size#"Mem", MxARID>;
+  def MxARID # size       : MxMemOp<(ops MxDisp16:$disp, AR32:$reg),    ResSize, "p", "printARID"#size#"Mem", MxARID>;
+  def MxARID # size # _TC : MxMemOp<(ops MxDisp16:$disp, AR32_TC:$reg), ResSize, "p", "printARID"#size#"Mem", MxARID>;
 } // foreach size
 
 // ADDRESS REGISTER INDIRECT WITH INDEX. This addressing mode requires one word
@@ -377,8 +381,8 @@ foreach size = ["8", "16", "32"] in {
 def MxARII       : MxOpClass<"ARII">;
 foreach size = ["8", "16", "32"] in {
   defvar ResSize = !cast<MxSize>("MxSize"#size);
-  def MxARII # size       : MxMemOp<(ops i8imm:$disp, AR32:$reg,    XR32:$index), ResSize, "f", "printARII"#size#"Mem", MxARII>;
-  def MxARII # size # _TC : MxMemOp<(ops i8imm:$disp, AR32_TC:$reg, XR32:$index), ResSize, "f", "printARII"#size#"Mem", MxARII>;
+  def MxARII # size       : MxMemOp<(ops MxDisp8:$disp, AR32:$reg,    XR32:$index), ResSize, "f", "printARII"#size#"Mem", MxARII>;
+  def MxARII # size # _TC : MxMemOp<(ops MxDisp8:$disp, AR32_TC:$reg, XR32:$index), ResSize, "f", "printARII"#size#"Mem", MxARII>;
 } // foreach size
 
 // ABSOLUTE SHORT ADDRESS. This addressing mode requires one word of extension.
@@ -423,7 +427,7 @@ defvar ResSize = !cast<MxSize>("MxSize"#size);
 // counter and the Sign-extended 16-bit displacement integer in the extension
 // word. The value in the program counter is the address of the extension word.
 // The reference is classified as a program reference.
-def MxPCD # size : MxMemOp<(ops i16imm), ResSize,  "q", "printPCD"#size#"Mem", MxPCD>;
+def MxPCD # size : MxMemOp<(ops MxDisp16), ResSize,  "q", "printPCD"#size#"Mem", MxPCD>;
 
 // PROGRAM COUNTER WITH INDEX. This addressing mode requires one word of
 // extension. The address is the sum of the address in the program counter, the
@@ -431,7 +435,7 @@ def MxPCD # size : MxMemOp<(ops i16imm), ResSize,  "q", "printPCD"#size#"Mem", M
 // word, and the contents of the index register.  The value in the program
 // counter is the address of the extension word. This reference is classified as
 // a program reference.
-def MxPCI # size : MxMemOp<(ops i8imm:$disp, XR32:$index), ResSize,  "k", "printPCI"#size#"Mem", MxPCI>;
+def MxPCI # size : MxMemOp<(ops MxDisp8:$disp, XR32:$index), ResSize,  "k", "printPCI"#size#"Mem", MxPCI>;
 } // foreach size
 
 // PROGRAM COUNTER WITH INDEX (BASE DISPLACEMENT)
@@ -470,6 +474,11 @@ def Mxi8imm  : MxOp<i8,  MxSize8,  "i">;
 def Mxi16imm : MxOp<i16, MxSize16, "i">;
 def Mxi32imm : MxOp<i32, MxSize32, "i">;
 } // OPERAND_IMMEDIATE
+
+// The data of moveq: a byte that the CPU sign-extends to a long word.
+let OperandType = "OPERAND_IMMEDIATE", PrintMethod = "printImmediate",
+    DecoderMethod = "DecodeSImm<8>" in
+def Mxi8simm : MxOp<i8, MxSize8, "i">;
 
 // The count of a shift or rotate by an immediate, 1 to 8. Its 3-bit field
 // holds 8 as 0.

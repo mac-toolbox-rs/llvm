@@ -125,6 +125,15 @@ static DecodeStatus DecodeImm32(MCInst &Inst, uint64_t Imm, uint64_t Address,
   return DecodeStatus::Success;
 }
 
+// A signed field: a displacement, or the data of moveq.
+template <unsigned N>
+static DecodeStatus DecodeSImm(MCInst &Inst, uint64_t Imm, uint64_t Address,
+                               const void *Decoder) {
+  assert(isUInt<N>(Imm));
+  Inst.addOperand(MCOperand::createImm(SignExtend64<N>(Imm)));
+  return DecodeStatus::Success;
+}
+
 // The count of a shift or rotate by an immediate: 1 to 7, and 0 for 8.
 static DecodeStatus DecodeShiftImm(MCInst &Inst, uint64_t Imm, uint64_t Address,
                                    const void *Decoder) {
