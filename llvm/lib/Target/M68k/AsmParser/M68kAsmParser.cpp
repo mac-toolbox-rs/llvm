@@ -103,11 +103,11 @@ struct M68kMemOp {
   Kind Op;
   MCRegister OuterReg;
   MCRegister InnerReg;
-  const MCExpr *OuterDisp;
-  const MCExpr *InnerDisp;
+  const MCExpr *OuterDisp = nullptr;
+  const MCExpr *InnerDisp = nullptr;
   uint8_t Scale : 4;
-  const MCExpr *Expr;
-  uint16_t RegMask;
+  const MCExpr *Expr = nullptr;
+  uint16_t RegMask = 0;
   uint8_t AtLeast68020 : 1;
 
   M68kMemOp() {}
@@ -970,6 +970,14 @@ ParseStatus M68kAsmParser::parseMemOp(OperandVector &Operands) {
   if (OpCount > 1)
     return Error(Start, "only one of post-increment, pre-decrement or "
                         "displacement can be used");
+
+  // A missing displacement is 0: (%a0,%d1) is (0,%a0,%d1), and (%pc), which
+  // has no mode without a displacement, is (0,%pc).
+  if (!HasDisplacement && !IsPD && !IsPI &&
+      (HasIndex || MemOp.OuterReg == M68k::PC)) {
+    MemOp.OuterDisp = MCConstantExpr::create(0, getContext());
+    HasDisplacement = true;
+  }
 
   if (IsPD) {
     MemOp.Op = M68kMemOp::Kind::RegPreDecrement;
