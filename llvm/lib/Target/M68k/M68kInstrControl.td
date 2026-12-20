@@ -445,6 +445,8 @@ def TRAPV : MxInst<(outs), (ins), "trapv", []> {
   let Inst = (descend 0b0100, 0b1110, 0b0111, 0b0110);
 }
 
+// bkpt is new in the 68010.
+let Predicates = [AtLeastM68010] in
 def BKPT : MxInst<(outs), (ins MxBkptimm:$vect), "bkpt\t$vect", []> {
   let Inst = (descend 0b0100, 0b1000, 0b0100, 0b1 , (operand "$vect", 3));
 }
