@@ -1,4 +1,4 @@
-; RUN: llvm-mc --show-encoding -triple=m68k %s | FileCheck %s
+; RUN: llvm-mc --show-encoding -triple=m68k -mcpu=M68020 %s | FileCheck %s
 
 # CHECK:      link.w %a2, #1023
 # CHECK-SAME: encoding: [0x4e,0x52,0x03,0xff]
