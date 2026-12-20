@@ -691,8 +691,11 @@ multiclass MxDiMuOp<string MN, bits<4> CMD> {
 
 defm DIV : MxDiMuOp<"div", 0x8>;
 
+// The 32-bit multiply and divide are new in the 68020.
+let Predicates = [AtLeastM68020] in {
 def SDIVd32d32 : MxDiMuOp_DD_Long<"divs.l", sdiv, 0x131, /*SIGNED*/true, /*DIV*/true>;
 def UDIVd32d32 : MxDiMuOp_DD_Long<"divu.l", udiv, 0x131, /*SIGNED*/false, /*DIV*/true>;
+}
 
 // This is used to cast immediates to 16-bits for operations which don't
 // support smaller immediate sizes.
@@ -790,8 +793,10 @@ def : Pat<(urem i16:$dst, Mxi16immSExt16:$opd),
 
 defm MUL : MxDiMuOp<"mul", 0xC>;
 
+let Predicates = [AtLeastM68020] in {
 def SMULd32d32 : MxDiMuOp_DD_Long<"muls.l", MxSMul, 0x130, /*SIGNED*/true>;
 def UMULd32d32 : MxDiMuOp_DD_Long<"mulu.l", MxUMul, 0x130, /*SIGNED*/false>;
+}
 
 // RR
 def : Pat<(mul i16:$dst, i16:$opd),
@@ -809,6 +814,7 @@ def : Pat<(mulhu i16:$dst, i16:$opd),
             (SWAP (UMULd32d16 (MOVXr32r16 $dst), $opd)),
              MxSubRegIndex16Lo)>;
 
+let Predicates = [AtLeastM68020] in
 def : Pat<(mul i32:$dst, i32:$opd), (SMULd32d32 $dst, $opd)>;
 
 def : Pat<(MxMulU16 i32:$dst, i32:$opd),

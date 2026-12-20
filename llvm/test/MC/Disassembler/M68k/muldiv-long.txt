@@ -1,0 +1,22 @@
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68020 %s 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=M68020
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68010 %s 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=M68000
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68000 %s 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=M68000
+
+# The 32-bit multiply and divide are new in the 68020. On the 68000 and the
+# 68010 their opcodes are not instructions, and were decoded as them.
+
+# M68020: divs.l %d0, %d4
+# M68000: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x4c 0x40 0x48 0x04
+# M68020: divu.l %d2, %d1
+# M68000: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x4c 0x42 0x10 0x01
+# M68020: muls.l %d1, %d0
+# M68000: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x4c 0x01 0x08 0x00
+# M68020: mulu.l %d1, %d0
+# M68000: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x4c 0x01 0x00 0x00
