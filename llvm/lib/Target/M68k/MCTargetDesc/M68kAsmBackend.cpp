@@ -114,6 +114,8 @@ static unsigned getRelaxedOpcodeBranch(unsigned Op) {
   // 8 -> 16
   case M68k::BRA8:
     return M68k::BRA16;
+  case M68k::BSR8:
+    return M68k::BSR16;
   case M68k::Bcc8:
     return M68k::Bcc16;
   case M68k::Bls8:
@@ -146,6 +148,8 @@ static unsigned getRelaxedOpcodeBranch(unsigned Op) {
   // 16 -> 32
   case M68k::BRA16:
     return M68k::BRA32;
+  case M68k::BSR16:
+    return M68k::BSR32;
   case M68k::Bcc16:
     return M68k::Bcc32;
   case M68k::Bls16:

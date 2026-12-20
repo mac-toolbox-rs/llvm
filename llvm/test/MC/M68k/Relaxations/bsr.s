@@ -23,7 +23,7 @@ TIGHT:
 
 ; CHECK-LABEL: <RELAXED>:
 RELAXED:
-  ; CHECK: bsr.b   $82
+  ; CHECK: bsr.w   $84
 	bsr.b	.LBB1_2
 	move.l	$0, $0
 	move.l	$0, $0
@@ -47,5 +47,14 @@ ZERO:
   ; CHECK: bsr.w    $2
 	bsr.w	.LBB2_1
 .LBB2_1:
+	add.l	#0, %d0
+	rts
+
+; A displacement of 0 in the byte of bsr.b means a word displacement follows.
+; CHECK-LABEL: <ZERO_BYTE>:
+ZERO_BYTE:
+  ; CHECK: bsr.w    $2
+	bsr.b	.LBB3_1
+.LBB3_1:
 	add.l	#0, %d0
 	rts
