@@ -1,34 +1,35 @@
 # RUN: llvm-mc -disassemble -triple m68k %s | FileCheck %s
-# RUN: llvm-mc -disassemble -triple m68k %s | llvm-mc -triple m68k -show-encoding \
-# RUN:   | FileCheck %s --check-prefix=ENC
+# RUN: llvm-mc -disassemble -triple m68k %s | llvm-mc -triple m68k -filetype=obj -o %t
+# RUN: llvm-objdump -d %t | FileCheck %s --check-prefix=ENC
 
 # A branch displacement is signed. It was decoded unsigned and printed as an
 # address, so `60 fe` showed as `bra $fe`, which reassembles to a forward
 # word branch 6000 00FE; and `bra -2` printed as `bra $fffffffe`, which the
-# assembler rejects. It now prints as -$2, which reassembles to the same
-# bytes.
+# assembler rejects. It prints relative to the location counter, which
+# reassembles to the same bytes: a number is the address of the target, and
+# the displacement is relative to the word after the opcode word.
 
-# CHECK:      bra -$2
-# ENC:        bra -$2 ; encoding: [0x60,0xfe]
+# CHECK:      bra .+0
+# ENC:        0: 60 fe
 0x60 0xfe
-# CHECK-NEXT: bne -$7c
-# ENC-NEXT:   bne -$7c ; encoding: [0x66,0x84]
+# CHECK-NEXT: bne .-122
+# ENC-NEXT:   2: 66 84
 0x66 0x84
-# CHECK-NEXT: bsr.b -$80
-# ENC-NEXT:   bsr.b -$80 ; encoding: [0x61,0x80]
+# CHECK-NEXT: bsr.b .-126
+# ENC-NEXT:   4: 61 80
 0x61 0x80
-# CHECK-NEXT: bra $7f
-# ENC-NEXT:   bra $7f ; encoding: [0x60,0x7f]
+# CHECK-NEXT: bra .+129
+# ENC-NEXT:   6: 60 7f
 0x60 0x7f
-# CHECK-NEXT: bra -$82
-# ENC-NEXT:   bra -$82 ; encoding: [0x60,0x00,0xff,0x7e]
+# CHECK-NEXT: bra .-128
+# ENC-NEXT:   8: 60 00 ff 7e
 0x60 0x00 0xff 0x7e
-# CHECK-NEXT: beq -$8000
-# ENC-NEXT:   beq -$8000 ; encoding: [0x67,0x00,0x80,0x00]
+# CHECK-NEXT: beq .-32766
+# ENC-NEXT:   c: 67 00 80 00
 0x67 0x00 0x80 0x00
-# CHECK-NEXT: bsr.w $7ffe
-# ENC-NEXT:   bsr.w $7ffe ; encoding: [0x61,0x00,0x7f,0xfe]
+# CHECK-NEXT: bsr.w .+32768
+# ENC-NEXT:   10: 61 00 7f fe
 0x61 0x00 0x7f 0xfe
-# CHECK-NEXT: dbf %d0, -$4
-# ENC-NEXT:   dbf %d0, -$4 ; encoding: [0x51,0xc8,0xff,0xfc]
+# CHECK-NEXT: dbf %d0, .-2
+# ENC-NEXT:   14: 51 c8 ff fc
 0x51 0xc8 0xff 0xfc

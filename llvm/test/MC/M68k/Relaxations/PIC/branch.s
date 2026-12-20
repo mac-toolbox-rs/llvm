@@ -5,7 +5,7 @@
 
 ; CHECK-LABEL: <TIGHT>:
 TIGHT:
-	; CHECK: bra  $7f
+	; CHECK: bra  .+129
 	; INSTR: bra .LBB0_2 ; encoding: [0x60,A]
 	bra	.LBB0_2
 	.space 0x7F  ; i8::MAX
@@ -15,7 +15,7 @@ TIGHT:
 
 ; CHECK-LABEL: <RELAXED>:
 RELAXED:
-	; CHECK: bra  $82
+	; CHECK: bra  .+132
 	; INSTR: bra .LBB1_2 ; encoding: [0x60,A]
 	bra	.LBB1_2
 	.space 0x80  ; Greater than i8::MAX
@@ -25,7 +25,7 @@ RELAXED:
 
 ; CHECK-LABEL: <ZERO>:
 ZERO:
-	; CHECK: bra  $2
+	; CHECK: bra  .+4
 	; INSTR: bra .LBB3_1 ; encoding: [0x60,A]
 	bra	.LBB3_1
 .LBB3_1:

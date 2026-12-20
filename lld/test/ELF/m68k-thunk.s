@@ -15,7 +15,7 @@
 # CHECK:      <_start>:
 # CHECK-NEXT:   10000: jsr (30,%pc)
 # CHECK-NEXT:   10004: jsr (10,%pc)
-# CHECK-NEXT:   10008: bra $16
+# CHECK-NEXT:   10008: bra .+24
 # CHECK-NEXT:   1000c: jsr (6,%pc)
 
 ## The thunk of weakfn (undefined, at 0) at 0x10014 and the thunk of far at

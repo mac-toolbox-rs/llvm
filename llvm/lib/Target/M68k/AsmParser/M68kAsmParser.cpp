@@ -203,6 +203,7 @@ public:
   bool isAddr32() const { return isAddrN<32>(); }
   bool isAbsAddr() const;
   void addAddrOperands(MCInst &Inst, unsigned N) const;
+  void addBrTargetOperands(MCInst &Inst, unsigned N) const;
 
   // ARI
   bool isARI() const;
@@ -457,16 +458,18 @@ bool M68kOperand::isAddr() const {
 }
 // TODO: Maybe we can also store the size of OuterDisp
 // in Size?
-// A branch displacement. The byte form cannot hold 0 or -1: a byte of $00
-// says that a word displacement follows, and $FF a long one (on the 68020).
+// A branch target. A number is the address of the target, as in GNU as, and
+// is resolved by a PC-relative relocation like a symbol defined later: it
+// was taken as the displacement when it was known as the line was parsed,
+// so `.set x,0x400` before `bra x` gave 6000 0400 and after it R_68K_PC16
+// *ABS*+0x400. Like a symbol, it starts in the byte form and is relaxed.
 template <unsigned N> bool M68kOperand::isAddrN() const {
-  if (isAddr()) {
-    int64_t Res;
-    if (MemOp.OuterDisp->evaluateAsAbsolute(Res))
-      return isInt<N>(Res) && (N != 8 || (Res != 0 && Res != -1));
-    return true;
-  }
-  return false;
+  if (!isAddr())
+    return false;
+  int64_t Res;
+  if (MemOp.OuterDisp->evaluateAsAbsolute(Res))
+    return isInt<32>(Res) || isUInt<32>(Res);
+  return true;
 }
 // An absolute long address: any 32-bit address, 0x8000 and 0xffff8000 alike.
 bool M68kOperand::isAbsAddr() const {
@@ -479,6 +482,11 @@ bool M68kOperand::isAbsAddr() const {
 }
 void M68kOperand::addAddrOperands(MCInst &Inst, unsigned N) const {
   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
+}
+// Keep a number as an expression, so that the code emitter gives it a
+// PC-relative fixup; an immediate would be encoded as the displacement.
+void M68kOperand::addBrTargetOperands(MCInst &Inst, unsigned N) const {
+  Inst.addOperand(MCOperand::createExpr(MemOp.OuterDisp));
 }
 
 // A displacement that is a constant must fit its field, which would otherwise

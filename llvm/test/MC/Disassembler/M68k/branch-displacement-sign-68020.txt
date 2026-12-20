@@ -1,18 +1,18 @@
 # RUN: llvm-mc -disassemble -triple m68k -mcpu=M68020 %s | FileCheck %s
 # RUN: llvm-mc -disassemble -triple m68k -mcpu=M68020 %s \
-# RUN:   | llvm-mc -triple m68k -mcpu=M68020 -show-encoding \
-# RUN:   | FileCheck %s --check-prefix=ENC
+# RUN:   | llvm-mc -triple m68k -mcpu=M68020 -filetype=obj -o %t
+# RUN: llvm-objdump -d --mcpu=M68020 %t | FileCheck %s --check-prefix=ENC
 
 # A branch displacement is signed: a negative word displacement printed as
 # $ff7e reassembled to a long branch 60FF 0000 FF7E, and a negative long one
 # printed as a 32-bit address.
 
-# CHECK:      bra -$82
-# ENC:        bra -$82 ; encoding: [0x60,0x00,0xff,0x7e]
+# CHECK:      bra .-128
+# ENC:        0: 60 00 ff 7e
 0x60 0x00 0xff 0x7e
-# CHECK-NEXT: bsr.l -$12345
-# ENC-NEXT:   bsr.l -$12345 ; encoding: [0x61,0xff,0xff,0xfe,0xdc,0xbb]
+# CHECK-NEXT: bsr.l .-74563
+# ENC-NEXT:   4: 61 ff ff fe dc bb
 0x61 0xff 0xff 0xfe 0xdc 0xbb
-# CHECK-NEXT: bne -$2
-# ENC-NEXT:   bne -$2 ; encoding: [0x66,0xfe]
+# CHECK-NEXT: bne .+0
+# ENC-NEXT:   a: 66 fe
 0x66 0xfe

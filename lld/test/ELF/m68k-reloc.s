@@ -25,7 +25,7 @@ foo:
 ;; The PC-relative displacements count from the extension word.
 ; CHECK:      <_start>:
 ; CHECK-NEXT:   10000: jsr $10016
-; CHECK-NEXT:   10006: bsr.w $e
+; CHECK-NEXT:   10006: bsr.w .+16
 ; CHECK-NEXT:   1000a: lea (244,%pc), %a0
 ; CHECK-NEXT:   1000e: move.l #65792, %d0
 ; CHECK:      <foo>:

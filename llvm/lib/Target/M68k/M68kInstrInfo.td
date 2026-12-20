@@ -390,7 +390,8 @@ foreach size = ["8", "16", "32"] in {
 // extended before it is used.  The reference is classified as a data reference
 // with the exception of the jump and jump-tosubroutine instructions.
 def MxAddr     : MxOpClass<"Addr">;
-let RenderMethod = "addAddrOperands" in {
+// Branch targets: a number is the address of the target, not a displacement.
+let RenderMethod = "addBrTargetOperands" in {
   // This hierarchy ensures Addr8 will always be parsed
   // before other larger-width variants.
   def MxAddr32   : MxOpClass<"Addr32", [MxAddr]>;

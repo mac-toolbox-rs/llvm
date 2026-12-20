@@ -3,7 +3,7 @@
 
 ; CHECK-LABEL: <TIGHT>:
 TIGHT:
-  ; CHECK: bsr.w   $7a
+  ; CHECK: bsr.w   .+124
 	bsr.w	.LBB0_2
 	move.l	$0, $0
 	move.l	$0, $0
@@ -23,7 +23,7 @@ TIGHT:
 
 ; CHECK-LABEL: <RELAXED>:
 RELAXED:
-  ; CHECK: bsr.w   $84
+  ; CHECK: bsr.w   .+134
 	bsr.b	.LBB1_2
 	move.l	$0, $0
 	move.l	$0, $0
@@ -44,7 +44,7 @@ RELAXED:
 
 ; CHECK-LABEL: <ZERO>:
 ZERO:
-  ; CHECK: bsr.w    $2
+  ; CHECK: bsr.w    .+4
 	bsr.w	.LBB2_1
 .LBB2_1:
 	add.l	#0, %d0
