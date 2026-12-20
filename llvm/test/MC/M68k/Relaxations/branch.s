@@ -3,7 +3,7 @@
 
 ; CHECK-LABEL: <TIGHT>:
 TIGHT:
-        ; CHECK: bra  $78
+        ; CHECK: bra  .+122
 	bra	.LBB0_2
 	move.l	$0, $0
 	move.l	$0, $0
@@ -23,7 +23,7 @@ TIGHT:
 
 ; CHECK-LABEL: <RELAXED>:
 RELAXED:
-        ; CHECK: bra  $84
+        ; CHECK: bra  .+134
 	bra	.LBB1_2
 	move.l	$0, $0
 	move.l	$0, $0
@@ -44,7 +44,7 @@ RELAXED:
 
 ; CHECK-LABEL: <ZERO>:
 ZERO:
-        ; CHECK: bra  $2
+        ; CHECK: bra  .+4
 	bra	.LBB2_1
 .LBB2_1:
 	add.l	#0, %d0

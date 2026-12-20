@@ -161,9 +161,11 @@ void M68kInstPrinter::printScale(const MCInst *MI, unsigned opNum,
 }
 
 // NOTE forcing (W,L) size available since M68020 only
-// A branch displacement is signed, and printed as the assembler reads it
-// back: -2 is -$2. Printed as a 32-bit address, $fffffffe, it was read back
-// as a displacement that fits no branch.
+// A decoded branch displacement prints relative to the location counter: the
+// assembler takes a number as the address of the target, as GNU as does, so
+// `bra $4` would be a branch to address 4. The displacement is relative to
+// the word after the opcode word, so a displacement of 2 is `.+4` and one of
+// -2, a branch to itself, is `.+0`.
 void M68kInstPrinter::printPCRelImm(const MCInst *MI, uint64_t Address,
                                     unsigned opNum, raw_ostream &O) {
   const MCOperand &MO = MI->getOperand(opNum);
@@ -173,11 +175,11 @@ void M68kInstPrinter::printPCRelImm(const MCInst *MI, uint64_t Address,
   }
   assert(MO.isImm() && "a branch target needs an immediate");
   // The 32-bit displacement is decoded unsigned.
-  int64_t Disp = static_cast<int32_t>(MO.getImm());
-  if (Disp < 0)
-    O << format("-$%" PRIx64, -Disp);
-  else
-    O << format("$%" PRIx64, Disp);
+  int64_t Offset = static_cast<int64_t>(static_cast<int32_t>(MO.getImm())) + 2;
+  O << '.';
+  if (Offset >= 0)
+    O << '+';
+  O << Offset;
 }
 
 void M68kInstPrinter::printAbsMem(const MCInst *MI, unsigned opNum,

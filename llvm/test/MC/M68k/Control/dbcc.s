@@ -13,12 +13,12 @@
 ; CHECK: dble %d4, loop ; encoding: [0x5f,0xcc,A,A]
 
 ; The displacement is relative to the extension word.
-; OBJ:      2: 57 c8 ff fc dbeq %d0, -$4
-; OBJ-NEXT: 6: 51 c9 ff f8 dbf %d1, -$8
-; OBJ-NEXT: a: 51 cf 00 0e dbf %d7, $e
-; OBJ-NEXT: e: 50 ca ff f0 dbt %d2, -$10
-; OBJ-NEXT: 12: 52 cb ff ec dbhi %d3, -$14
-; OBJ-NEXT: 16: 5f cc ff e8 dble %d4, -$18
+; OBJ:      2: 57 c8 ff fc dbeq %d0, .-2
+; OBJ-NEXT: 6: 51 c9 ff f8 dbf %d1, .-6
+; OBJ-NEXT: a: 51 cf 00 0e dbf %d7, .+16
+; OBJ-NEXT: e: 50 ca ff f0 dbt %d2, .-14
+; OBJ-NEXT: 12: 52 cb ff ec dbhi %d3, .-18
+; OBJ-NEXT: 16: 5f cc ff e8 dble %d4, .-22
 loop:
   nop
   dbeq %d0, loop
