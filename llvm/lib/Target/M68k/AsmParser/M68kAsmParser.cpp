@@ -578,16 +578,18 @@ void M68kOperand::addPCIOperands(MCInst &Inst, unsigned N) const {
 bool M68kOperand::isPCIBD() const {
   if (!isMemOp() || !MemOp.AtLeast68020 || MemOp.OuterReg != M68k::PC)
     return false;
+  // Only these two forms have a displacement: -(%pc) and (%pc)+ have none.
+  if (MemOp.Op != M68kMemOp::Kind::RegIndirectDisplacement &&
+      MemOp.Op != M68kMemOp::Kind::RegIndirectDisplacementIndex)
+    return false;
   int64_t Value;
   bool IsConst = MemOp.OuterDisp->evaluateAsAbsolute(Value);
   if (MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacement)
     return !IsConst || !isInt<16>(Value);
   // The index must be a data or address register, as in the brief format.
   // Any other register, or none, would be encoded as a suppressed index.
-  if (MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex)
-    return isIndexRegister(MemOp.InnerReg) &&
-           (MemOp.Scale != 1 || !IsConst || !isInt<8>(Value));
-  return false;
+  return isIndexRegister(MemOp.InnerReg) &&
+         (MemOp.Scale != 1 || !IsConst || !isInt<8>(Value));
 }
 bool M68kOperand::isPCIBD32() const {
   return isPCIBD() &&
