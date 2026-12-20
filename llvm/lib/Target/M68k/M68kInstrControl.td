@@ -216,7 +216,8 @@ foreach cc = [ "cc", "ls", "lt", "eq", "mi", "ne", "ge",
 
   def B#cc#"32"
     : MxBcc<cc, MxBrTarget32, (descend 0b1111, 0b1111),
-            (operand "$dst", 32, (encoder "encodePCRelImm<32>"))>;
+            (operand "$dst", 32, (encoder "encodePCRelImm<32>"),
+                                 (decoder "DecodeImm32"))>;
 }
 
 foreach cc = [ "cc", "ls", "lt", "eq", "mi", "ne", "ge",
