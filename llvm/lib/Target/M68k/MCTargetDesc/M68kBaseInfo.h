@@ -288,6 +288,32 @@ static inline bool isAddressRegister(unsigned RegNo) {
   }
 }
 
+/// Return true for the 16-bit (low word) views of the data and address
+/// registers, as a word-sized index register (%d0.w) is written.
+static inline bool isWordRegister(unsigned RegNo) {
+  switch (RegNo) {
+  case M68k::WD0:
+  case M68k::WD1:
+  case M68k::WD2:
+  case M68k::WD3:
+  case M68k::WD4:
+  case M68k::WD5:
+  case M68k::WD6:
+  case M68k::WD7:
+  case M68k::WA0:
+  case M68k::WA1:
+  case M68k::WA2:
+  case M68k::WA3:
+  case M68k::WA4:
+  case M68k::WA5:
+  case M68k::WA6:
+  case M68k::WSP:
+    return true;
+  default:
+    return false;
+  }
+}
+
 static inline bool hasMultiMIOperands(unsigned Op, unsigned LogicalOpIdx) {
   return M68k::getLogicalOperandSize(Op, LogicalOpIdx) > 1;
 }
