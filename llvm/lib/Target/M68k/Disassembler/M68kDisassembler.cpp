@@ -125,6 +125,14 @@ static DecodeStatus DecodeImm32(MCInst &Inst, uint64_t Imm, uint64_t Address,
   return DecodeStatus::Success;
 }
 
+// The count of a shift or rotate by an immediate: 1 to 7, and 0 for 8.
+static DecodeStatus DecodeShiftImm(MCInst &Inst, uint64_t Imm, uint64_t Address,
+                                   const void *Decoder) {
+  assert(isUInt<3>(Imm));
+  Inst.addOperand(MCOperand::createImm(Imm == 0 ? 8 : Imm));
+  return DecodeStatus::Success;
+}
+
 static DecodeStatus DecodeScale(MCInst &Inst, uint64_t Imm, uint64_t Address,
                                 const void *Decoder) {
   assert(isUInt<2>(Imm));
