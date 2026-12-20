@@ -546,10 +546,13 @@ multiclass MMxCmp_RM<MxType TYPE> {
 }
 
 multiclass MMxCmp_MI<MxType TYPE> {
+  // A PC-relative destination of cmpi is new in the 68020.
+  let Predicates = [AtLeastM68020] in {
   def NAME#TYPE.KOp.Letter#"i" : MxCmp_MI<TYPE, TYPE.KOp, TYPE.KPat,
                                           MxEncAddrMode_k<"mem">>;
   def NAME#TYPE.QOp.Letter#"i" : MxCmp_MI<TYPE, TYPE.QOp, TYPE.QPat,
                                           MxEncAddrMode_q<"mem">>;
+  }
   def NAME#TYPE.POp.Letter#"i" : MxCmp_MI<TYPE, TYPE.POp, TYPE.PPat,
                                           MxEncAddrMode_p<"mem">>;
   def NAME#TYPE.FOp.Letter#"i" : MxCmp_MI<TYPE, TYPE.FOp, TYPE.FPat,

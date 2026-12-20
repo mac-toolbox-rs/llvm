@@ -1,0 +1,16 @@
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68020 %s 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=M68020
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68010 %s 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=M68000
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68000 %s 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=M68000
+
+# A PC-relative destination of cmpi is new in the 68020. On the 68000 and the
+# 68010 these opcodes are not instructions, and were decoded as cmpi.
+
+# M68020: cmpi.w #1, (8,%pc)
+# M68000: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x0c 0x7a 0x00 0x01 0x00 0x08
+# M68020: cmpi.l #1, (8,%pc,%d0)
+# M68000: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x0c 0xbb 0x00 0x00 0x00 0x01 0x08 0x08
