@@ -992,9 +992,6 @@ ParseStatus M68kAsmParser::parseRegOrMoveMask(OperandVector &Operands) {
     unsigned FirstRegisterIndex = getRegisterIndex(FirstRegister);
     unsigned LastRegisterIndex = getRegisterIndex(LastRegister);
 
-    uint16_t NumNewBits = LastRegisterIndex - FirstRegisterIndex + 1;
-    uint16_t NewMaskBits = ((1 << NumNewBits) - 1) << FirstRegisterIndex;
-
     if (IsFirstRegister && (FirstRegister == LastRegister)) {
       // First register range is a single register, simplify to just Reg
       // so that it matches more operands.
@@ -1004,17 +1001,27 @@ ParseStatus M68kAsmParser::parseRegOrMoveMask(OperandVector &Operands) {
       if (MemOp.Op == M68kMemOp::Kind::Reg) {
         // This is the second register being specified - expand the Reg operand
         // into a mask first.
-        MemOp.Op = M68kMemOp::Kind::RegMask;
-        MemOp.RegMask = 1 << getRegisterIndex(MemOp.OuterReg);
-
-        if (MemOp.RegMask == 0)
+        unsigned Index = getRegisterIndex(MemOp.OuterReg);
+        if (Index >= 16)
           return Error(getLexer().getLoc(),
                        "special registers cannot be used in register masks");
+
+        MemOp.Op = M68kMemOp::Kind::RegMask;
+        MemOp.RegMask = 1 << Index;
       }
 
       if ((FirstRegisterIndex >= 16) || (LastRegisterIndex >= 16))
         return Error(getLexer().getLoc(),
                      "special registers cannot be used in register masks");
+
+      // A range that runs backwards would wrap the count of new bits around
+      // and name registers outside it.
+      if (LastRegisterIndex < FirstRegisterIndex)
+        return Error(getLexer().getLoc(),
+                     "register range must be in ascending order");
+
+      unsigned NumNewBits = LastRegisterIndex - FirstRegisterIndex + 1;
+      uint16_t NewMaskBits = ((1u << NumNewBits) - 1) << FirstRegisterIndex;
 
       if (NewMaskBits & MemOp.RegMask)
         return Error(getLexer().getLoc(), "conflicting masked registers");
