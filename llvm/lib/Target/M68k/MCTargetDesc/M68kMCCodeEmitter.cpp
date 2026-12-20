@@ -59,6 +59,10 @@ class M68kMCCodeEmitter : public MCCodeEmitter {
                       APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
                       const MCSubtargetInfo &STI) const;
 
+  void encodeImm8Word(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
+                      APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
+                      const MCSubtargetInfo &STI) const;
+
   void encodePCRelBaseDisp(const MCInst &MI, unsigned OpIdx,
                            unsigned InsertPos, APInt &Value,
                            SmallVectorImpl<MCFixup> &Fixups,
@@ -199,6 +203,15 @@ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
     addFixup(Fixups, InsertByte, Expr, MCFixup::getDataKindForSize(Size / 8),
              true);
   }
+}
+
+// A byte immediate, in the low half of its extension word; the high half is
+// clear.
+void M68kMCCodeEmitter::encodeImm8Word(const MCInst &MI, unsigned OpIdx,
+                                       unsigned InsertPos, APInt &Value,
+                                       SmallVectorImpl<MCFixup> &Fixups,
+                                       const MCSubtargetInfo &STI) const {
+  encodeRelocImm<8>(MI, OpIdx, InsertPos, Value, Fixups, STI);
 }
 
 // The base displacement of the full extension format, PC-relative: the PC
