@@ -450,11 +450,19 @@ void M68kOperand::addARIDOperands(MCInst &Inst, unsigned N) const {
   Inst.addOperand(MCOperand::createReg(MemOp.OuterReg));
 }
 
+// The index register of a brief extension word: a data or address register,
+// as a word or a long. Any other register (SR, CCR, PC, an FP register) has no
+// number to put in the extension word.
+static bool isBriefIndexRegister(MCRegister Reg) {
+  return M68k::XR32RegClass.contains(Reg) || M68k::XR16RegClass.contains(Reg);
+}
+
 // ARII
 bool M68kOperand::isARII() const {
   return isMemOp() &&
          MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex &&
-         M68k::AR32RegClass.contains(MemOp.OuterReg);
+         M68k::AR32RegClass.contains(MemOp.OuterReg) &&
+         isBriefIndexRegister(MemOp.InnerReg);
 }
 void M68kOperand::addARIIOperands(MCInst &Inst, unsigned N) const {
   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
@@ -493,7 +501,8 @@ void M68kOperand::addPCDOperands(MCInst &Inst, unsigned N) const {
 bool M68kOperand::isPCI() const {
   return isMemOp() &&
          MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex &&
-         MemOp.OuterReg == M68k::PC && MemOp.Scale == 1 && !MemOp.AtLeast68020;
+         MemOp.OuterReg == M68k::PC && MemOp.Scale == 1 &&
+         !MemOp.AtLeast68020 && isBriefIndexRegister(MemOp.InnerReg);
 }
 void M68kOperand::addPCIOperands(MCInst &Inst, unsigned N) const {
   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
