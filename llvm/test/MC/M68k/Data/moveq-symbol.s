@@ -8,13 +8,13 @@
 
 ; CHECK:      moveq #sym, %d2
 ; CHECK-SAME: encoding: [0x74,A]
-; CHECK-NEXT: fixup A - offset: 1, value: sym, kind: FK_Data_1
+; CHECK-NEXT: fixup A - offset: 1, value: sym, kind: fixup_M68k_SData8
 ; OBJ:        74 00         moveq #0, %d2
 ; OBJ-NEXT:   00000001: R_68K_8 sym
 moveq	#sym, %d2
 ; CHECK:      moveq #sym+4, %d1
 ; CHECK-SAME: encoding: [0x72,A]
-; CHECK-NEXT: fixup A - offset: 1, value: sym+4, kind: FK_Data_1
+; CHECK-NEXT: fixup A - offset: 1, value: sym+4, kind: fixup_M68k_SData8
 ; OBJ-NEXT:   72 00         moveq #0, %d1
 ; OBJ-NEXT:   00000003: R_68K_8 sym+0x4
 moveq	#sym+4, %d1
