@@ -12,7 +12,7 @@
 ///
 ///  Machine:
 ///
-///       BRA   [x]     BSR  [~]     Bcc [~]     DBcc [ ]     FBcc [ ]
+///       BRA   [x]     BSR  [~]     Bcc [~]     DBcc [~]     FBcc [ ]
 ///       FDBcc [ ]     FNOP [ ]     FPn [ ]     FScc [ ]     FTST [ ]
 ///       JMP   [~]     JSR  [x]     NOP [x]     RTD  [!]     RTR  [ ]
 ///       RTS   [x]     Scc  [~]     TST [ ]
@@ -217,6 +217,36 @@ foreach cc = [ "cc", "ls", "lt", "eq", "mi", "ne", "ge",
 def : Pat<(MxBrCond bb:$target, !cast<PatLeaf>("MxCOND"#cc), CCR),
           (!cast<Instruction>("B"#cc#"8") MxBrTarget8:$target)>;
 }
+
+/// --------------------------------------------------
+///  F  E  D  C | B  A  9  8 | 7  6  5  4  3 | 2  1  0
+/// --------------------------------------------------
+///  0  1  0  1 | CONDITION | 1  1  0  0  1 |   REG
+/// --------------------------------------------------
+///                16-BIT DISPLACEMENT
+/// --------------------------------------------------
+/// Unless the condition is true, decrement the low word of the data register,
+/// and branch unless it is then -1. The assembler only: the code generator
+/// does not make loops with it.
+let isBranch = 1, isTerminator = 1, Uses = [CCR],
+    Constraints = "$src = $dst" in
+class MxDBcc<string cc>
+    : MxInst<(outs MxDRD16:$dst), (ins MxDRD16:$src, MxBrTarget16:$target),
+             "db"#cc#"\t$dst, $target", []> {
+  let Inst = (ascend
+    (descend 0b0101, !cast<MxEncCondOp>("MxCC"#cc).Value, 0b11001,
+             (operand "$dst", 3)),
+    (operand "$target", 16, (encoder "encodePCRelImm<16>"))
+  );
+}
+
+foreach cc = [ "t", "f", "hi", "ls", "cc", "cs", "ne", "eq",
+               "vc", "vs", "pl", "mi", "ge", "lt", "gt", "le"] in
+def DB#cc : MxDBcc<cc>;
+
+// dbra is dbf, the loop that runs until the counter is -1.
+def : InstAlias<"dbra\t$dst, $target",
+                (DBf MxDRD16:$dst, MxBrTarget16:$target), 0>;
 
 /// -------------------------------------------------
 ///  F  E  D  C  B  A  9  8 | 7  6  5  4  3  2  1  0
