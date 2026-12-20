@@ -523,6 +523,8 @@ class MxBrTargetOperand<int N> : Operand<OtherVT> {
   let OperandType = "OPERAND_PCREL";
   let PrintMethod = "printPCRelImm";
   let ParserMatchClass = !cast<AsmOperandClass>("MxAddr"#N);
+  // A displacement is signed. The 32-bit one sets its own decoder.
+  let DecoderMethod = "DecodeSImm<"#N#">";
 }
 // Branch targets have OtherVT type and print as pc-relative values.
 def MxBrTarget8  : MxBrTargetOperand<8>;
