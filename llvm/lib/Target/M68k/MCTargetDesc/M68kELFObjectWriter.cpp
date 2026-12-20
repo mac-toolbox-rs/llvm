@@ -77,6 +77,20 @@ unsigned M68kELFObjectWriter::getRelocType(const MCFixup &Fixup,
     break;
   }
 
+  // GOTPCREL and PLT relocations are PC-relative, and GOTOFF and the TLS ones
+  // are not: each fits only an operand of its kind. `bra sym@GOTOFF` reached
+  // an assertion, and `lea (sym@TPOFF,%pc),%a0` or `move.l #sym@PLT,%d0` gave
+  // a relocation that computes the wrong value.
+  bool NeedsPCRel = Specifier == M68k::S_GOTPCREL || Specifier == M68k::S_PLT;
+  if (Specifier != M68k::S_None && NeedsPCRel != IsPCRel) {
+    reportError(Fixup.getLoc(),
+                IsPCRel ? "this relocation specifier cannot be used in a "
+                          "PC-relative operand"
+                        : "this relocation specifier can only be used in a "
+                          "PC-relative operand");
+    return ELF::R_68K_NONE;
+  }
+
   switch (Specifier) {
   default:
     llvm_unreachable("Unimplemented");
@@ -152,7 +166,6 @@ unsigned M68kELFObjectWriter::getRelocType(const MCFixup &Fixup,
     }
     llvm_unreachable("Unrecognized size");
   case M68k::S_GOTOFF:
-    assert(!IsPCRel);
     switch (Type) {
     case RT_32:
       return ELF::R_68K_GOTOFF32;
