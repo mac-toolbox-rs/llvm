@@ -54,6 +54,10 @@ class M68kMCCodeEmitter : public MCCodeEmitter {
                       APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
                       const MCSubtargetInfo &STI) const;
 
+  void encodeRelocSImm8(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
+                        APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
+                        const MCSubtargetInfo &STI) const;
+
   template <unsigned Size>
   void encodePCRelImm(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
                       APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
@@ -167,6 +171,24 @@ void M68kMCCodeEmitter::encodeRelocImm(const MCInst &MI, unsigned OpIdx,
     unsigned InsertByte = getBytePosition<Size>(InsertPos);
     addFixup(Fixups, InsertByte, Expr, MCFixup::getDataKindForSize(Size / 8));
   }
+}
+
+// A byte that the CPU sign-extends: the data of moveq, or the displacement of
+// a brief extension word. A value resolved later must fit as a signed byte.
+void M68kMCCodeEmitter::encodeRelocSImm8(const MCInst &MI, unsigned OpIdx,
+                                         unsigned InsertPos, APInt &Value,
+                                         SmallVectorImpl<MCFixup> &Fixups,
+                                         const MCSubtargetInfo &STI) const {
+  const MCOperand &MCO = MI.getOperand(OpIdx);
+  int64_t Imm;
+  if (MCO.isImm() ||
+      (MCO.isExpr() && MCO.getExpr()->evaluateAsAbsolute(Imm))) {
+    encodeRelocImm<8>(MI, OpIdx, InsertPos, Value, Fixups, STI);
+    return;
+  }
+  assert(MCO.isExpr() && "unexpected operand of a signed byte");
+  addFixup(Fixups, getBytePosition<8>(InsertPos), MCO.getExpr(),
+           M68k::fixup_M68k_SData8);
 }
 
 template <unsigned Size>

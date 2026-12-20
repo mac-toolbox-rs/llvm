@@ -172,7 +172,7 @@ class MxEncAddrMode_f<string opnd_name> : MxEncMemOp {
 
   let Supplement = MxEncBriefExt<opnd_name#".index", opnd_name#".disp",
                                  /*SCALE*/1,
-                                 "encodeRelocImm<8>">.Value;
+                                 "encodeRelocSImm8">.Value;
 }
 
 class MxEncAddrMode_j<string reg_opnd> : MxEncMemOp {

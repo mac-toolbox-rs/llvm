@@ -47,6 +47,8 @@ public:
   M68kAsmBackend(const Target &T, const MCSubtargetInfo &STI)
       : MCAsmBackend(llvm::endianness::big) {}
 
+  MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override;
+
   void applyFixup(const MCFragment &, const MCFixup &, const MCValue &,
                   uint8_t *Data, uint64_t Value, bool IsResolved) override;
 
@@ -72,6 +74,18 @@ public:
 };
 } // end anonymous namespace
 
+MCFixupKindInfo M68kAsmBackend::getFixupKindInfo(MCFixupKind Kind) const {
+  const static MCFixupKindInfo Infos[M68k::NumTargetFixupKinds] = {
+      // name                offset  bits  flags
+      {"fixup_M68k_SData8", 0, 8, 0},
+  };
+  if (Kind < FirstTargetFixupKind)
+    return MCAsmBackend::getFixupKindInfo(Kind);
+  assert(Kind - FirstTargetFixupKind < M68k::NumTargetFixupKinds &&
+         "Invalid kind!");
+  return Infos[Kind - FirstTargetFixupKind];
+}
+
 void M68kAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
                                 const MCValue &Target, uint8_t *Data,
                                 uint64_t Value, bool IsResolved) {
@@ -88,9 +102,12 @@ void M68kAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   // would go backwards.
   int64_t SValue = static_cast<int64_t>(Value);
   unsigned Bits = Size * 8;
-  bool Fits = IsResolved && Fixup.isPCRel()
-                  ? isIntN(Bits, SValue)
-                  : isIntN(Bits, SValue) || isUIntN(Bits, Value);
+  // So must a value of a field that the CPU sign-extends: a displacement of
+  // 200 in (d8,An,Xn) would go backwards.
+  bool Signed = (IsResolved && Fixup.isPCRel()) ||
+                Fixup.getKind() == M68k::fixup_M68k_SData8;
+  bool Fits = Signed ? isIntN(Bits, SValue)
+                     : isIntN(Bits, SValue) || isUIntN(Bits, Value);
   if (!Fits) {
     getContext().reportError(Fixup.getLoc(), "fixup value out of range");
     return;

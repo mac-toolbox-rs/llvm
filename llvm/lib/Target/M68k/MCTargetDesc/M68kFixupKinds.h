@@ -17,9 +17,22 @@
 #include "llvm/MC/MCFixup.h"
 
 namespace llvm {
+namespace M68k {
+enum Fixups {
+  // A byte that the CPU sign-extends: the data of moveq and the displacement
+  // of a brief extension word. Its relocation is the same as FK_Data_1's, but
+  // a value resolved by the assembler must fit as a signed byte.
+  fixup_M68k_SData8 = FirstTargetFixupKind,
+
+  LastTargetFixupKind,
+  NumTargetFixupKinds = LastTargetFixupKind - FirstTargetFixupKind
+};
+} // namespace M68k
+
 static inline unsigned getFixupKindLog2Size(unsigned Kind) {
   switch (Kind) {
   case FK_Data_1:
+  case M68k::fixup_M68k_SData8:
     return 0;
   case FK_Data_2:
     return 1;
