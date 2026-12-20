@@ -14,9 +14,7 @@
 #include "MCTargetDesc/M68kBaseInfo.h"
 #include "MCTargetDesc/M68kFixupKinds.h"
 
-#include "llvm/ADT/StringSwitch.h"
 #include "llvm/BinaryFormat/ELF.h"
-#include "llvm/BinaryFormat/MachO.h"
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
@@ -45,14 +43,9 @@ using namespace llvm;
 namespace {
 
 class M68kAsmBackend : public MCAsmBackend {
-  bool Allows32BitBranch;
-
 public:
   M68kAsmBackend(const Target &T, const MCSubtargetInfo &STI)
-      : MCAsmBackend(llvm::endianness::big),
-        Allows32BitBranch(llvm::StringSwitch<bool>(STI.getCPU())
-                              .CasesLower({"m68020", "m68030", "m68040"}, true)
-                              .Default(false)) {}
+      : MCAsmBackend(llvm::endianness::big) {}
 
   void applyFixup(const MCFragment &, const MCFixup &, const MCValue &,
                   uint8_t *Data, uint64_t Value, bool IsResolved) override;
@@ -200,7 +193,8 @@ bool M68kAsmBackend::mayNeedRelaxation(unsigned Opcode, ArrayRef<MCOperand>,
   if (Relaxed == Opcode)
     return false;
   // A 16-bit branch relaxes only to a 32-bit one, which needs the 68020.
-  if (!Allows32BitBranch && getRelaxedOpcode(Relaxed) == Relaxed)
+  if (!STI.hasFeature(M68k::FeatureISA20) &&
+      getRelaxedOpcode(Relaxed) == Relaxed)
     return false;
   return true;
 
@@ -216,12 +210,12 @@ bool M68kAsmBackend::fixupNeedsRelaxationAdvanced(const MCFragment &,
     return true;
   int64_t Value = static_cast<int64_t>(UnsignedValue);
 
-  if (!isInt<32>(Value) || (!Allows32BitBranch && !isInt<16>(Value)))
-    llvm_unreachable("Cannot relax the instruction, value does not fit");
-
   // Relax if the value is too big for a (signed) i8
   // (or signed i16 if 32 bit branches can be used). This means
-  // that byte-wide instructions have to matched by default
+  // that byte-wide instructions have to matched by default. A displacement
+  // that the largest form cannot hold either (more than 16 bits on the 68000
+  // and 68010, which have no 32-bit branch) is reported by applyFixup as out
+  // of range.
   unsigned KindLog2Size = getFixupKindLog2Size(Fixup.getKind());
   bool FixupFieldTooSmall = false;
   if (!isInt<8>(Value) && KindLog2Size == 0)
