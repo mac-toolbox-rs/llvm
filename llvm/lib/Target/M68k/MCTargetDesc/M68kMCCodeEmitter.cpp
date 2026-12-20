@@ -50,6 +50,9 @@ class M68kMCCodeEmitter : public MCCodeEmitter {
                          const MCSubtargetInfo &STI) const;
 
   template <unsigned Size>
+  bool checkImm(const MCInst &MI, int64_t Imm, bool Signed) const;
+
+  template <unsigned Size>
   void encodeRelocImm(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
                       APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
                       const MCSubtargetInfo &STI) const;
@@ -149,6 +152,20 @@ static void addFixup(SmallVectorImpl<MCFixup> &Fixups, uint32_t Offset,
 // M68kMCCodeEmitter does massage _byte_ ordering of the final encoded
 // instruction but it assumes everything aligns on word boundaries. So things
 // will go wrong if we don't take care of the _word_ ordering here.
+// A number written to a field must fit it, as a signed number for a field
+// that the CPU sign-extends: the bits that do not fit would silently be lost.
+// The assembler checks its operands, so this catches the code generator,
+// which once wrote frame offsets of more than 32 KB to a 16-bit displacement.
+template <unsigned Size>
+bool M68kMCCodeEmitter::checkImm(const MCInst &MI, int64_t Imm,
+                                 bool Signed) const {
+  if (isIntN(Size, Imm) || (!Signed && isUIntN(Size, Imm)))
+    return true;
+  Ctx.reportError(MI.getLoc(), "value " + Twine(Imm) + " does not fit its " +
+                                   Twine(Size) + "-bit field");
+  return false;
+}
+
 template <unsigned Size>
 void M68kMCCodeEmitter::encodeRelocImm(const MCInst &MI, unsigned OpIdx,
                                        unsigned InsertPos, APInt &Value,
@@ -157,6 +174,7 @@ void M68kMCCodeEmitter::encodeRelocImm(const MCInst &MI, unsigned OpIdx,
   using value_t = typename select_uint_t<Size>::type;
   const MCOperand &MCO = MI.getOperand(OpIdx);
   if (MCO.isImm()) {
+    checkImm<Size>(MI, MCO.getImm(), /*Signed=*/false);
     Value |= M68k::swapWord<value_t>(static_cast<value_t>(MCO.getImm()));
   } else if (MCO.isExpr()) {
     const MCExpr *Expr = MCO.getExpr();
@@ -164,6 +182,7 @@ void M68kMCCodeEmitter::encodeRelocImm(const MCInst &MI, unsigned OpIdx,
     // Absolute address
     int64_t Addr;
     if (Expr->evaluateAsAbsolute(Addr)) {
+      checkImm<Size>(MI, Addr, /*Signed=*/false);
       Value |= M68k::swapWord<value_t>(static_cast<value_t>(Addr));
       return;
     }
@@ -187,7 +206,8 @@ void M68kMCCodeEmitter::encodeRelocSImm(const MCInst &MI, unsigned OpIdx,
   int64_t Imm;
   if (MCO.isImm() ||
       (MCO.isExpr() && MCO.getExpr()->evaluateAsAbsolute(Imm))) {
-    encodeRelocImm<Size>(MI, OpIdx, InsertPos, Value, Fixups, STI);
+    if (checkImm<Size>(MI, MCO.isImm() ? MCO.getImm() : Imm, /*Signed=*/true))
+      encodeRelocImm<Size>(MI, OpIdx, InsertPos, Value, Fixups, STI);
     return;
   }
   assert(MCO.isExpr() && "unexpected operand of a signed byte or word");
@@ -203,6 +223,8 @@ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
   const MCOperand &MCO = MI.getOperand(OpIdx);
   if (MCO.isImm()) {
     using value_t = typename select_uint_t<Size>::type;
+    // A displacement; a 32-bit one may also be given as its unsigned bits.
+    checkImm<Size>(MI, MCO.getImm(), /*Signed=*/Size < 32);
     Value |= M68k::swapWord<value_t>(static_cast<value_t>(MCO.getImm()));
   } else if (MCO.isExpr()) {
     const MCExpr *Expr = MCO.getExpr();

@@ -1,0 +1,30 @@
+# RUN: not llc -mtriple=m68k -start-after=prolog-epilog -filetype=obj %s \
+# RUN:   -o /dev/null 2>&1 | FileCheck %s
+
+# The code emitter wrote a number to its field whatever its size, keeping
+# only the low bits, so a code generator bug became a silent miscompile: a
+# frame offset of 40000 was encoded as the displacement -25536. It is now an
+# error. The assembler already rejects such operands itself.
+
+# CHECK:      error: value 40000 does not fit its 16-bit field
+# CHECK-NEXT: error: value -40000 does not fit its 16-bit field
+# CHECK-NEXT: error: value 70000 does not fit its 16-bit field
+# CHECK-NOT:  error
+
+--- |
+  target triple = "m68k"
+  define void @f() { ret void }
+...
+---
+name:            f
+tracksRegLiveness: true
+body:             |
+  bb.0:
+    liveins: $a6
+    $a0 = LEA32p 40000, $sp
+    $d0 = MOV32rp -40000, $a6, implicit-def dead $ccr
+    $d0 = MOV32ri 70000, implicit-def dead $ccr
+    $d0 = MOV32rp -32768, $a6, implicit-def dead $ccr
+    $wd1 = MOV16ri 70000, implicit-def dead $ccr
+    RTS
+...
