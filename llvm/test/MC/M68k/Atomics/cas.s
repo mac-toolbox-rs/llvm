@@ -40,14 +40,14 @@ cas.w %d4, %d5, (6, %a3, %d1)
 cas.l %d6, %d7, (7, %a4, %d1)
 
 ; Absolute Long Address
-; CHECK: cas.b %d3, %d2, $ffffffffffffffff
+; CHECK: cas.b %d3, %d2, $ffffffff
 ; CHECK-SAME: ; encoding: [0x0a,0xf9,0x00,0x83,0xff,0xff,0xff,0xff]
 cas.b %d3, %d2, $ffffffffffffffff
 
-; CHECK: cas.w %d4, %d5, $ffffffffffffffff
+; CHECK: cas.w %d4, %d5, $ffffffff
 ; CHECK-SAME: ; encoding: [0x0c,0xf9,0x01,0x44,0xff,0xff,0xff,0xff]
 cas.w %d4, %d5, $ffffffffffffffff
 
-; CHECK: cas.l %d6, %d7, $ffffffffffffffff
+; CHECK: cas.l %d6, %d7, $ffffffff
 ; CHECK-SAME: ; encoding: [0x0e,0xf9,0x01,0xc6,0xff,0xff,0xff,0xff]
 cas.l %d6, %d7, $ffffffffffffffff

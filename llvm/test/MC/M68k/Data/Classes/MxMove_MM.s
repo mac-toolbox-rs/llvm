@@ -48,10 +48,10 @@ move.l	(42,%a1), (-1,%a1)
 
 ; FIXME: Currently we don't have the 'B' encoding
 ; (i.e. abs.W) so we're always using 32-bit absolute address.
-; CHECK:      move.b  $ffffffffffffffff, $0
+; CHECK:      move.b  $ffffffff, $0
 ; CHECK-SAME: encoding: [0x13,0xf9,0xff,0xff,0xff,0xff,0x00,0x00,0x00,0x00]
 move.b	$ffffffffffffffff, $0
-; CHECK:      move.l  $0, $ffffffffffffffff
+; CHECK:      move.l  $0, $ffffffff
 ; CHECK-SAME: encoding: [0x23,0xf9,0x00,0x00,0x00,0x00,0xff,0xff,0xff,0xff]
 move.l	$0, $ffffffffffffffff
 ; CHECK:      move.l  $7fffffff, $0

@@ -171,5 +171,6 @@ void M68kInstPrinter::printAbsMem(const MCInst *MI, unsigned opNum,
   }
 
   assert(MO.isImm() && "absolute memory addressing needs an immediate");
-  O << format("$%0" PRIx64, (uint64_t)MO.getImm());
+  // The address is 32 bits; -2 is $fffffffe.
+  O << format("$%0" PRIx32, static_cast<uint32_t>(MO.getImm()));
 }
