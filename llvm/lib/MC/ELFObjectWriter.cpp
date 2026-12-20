@@ -1381,7 +1381,9 @@ void ELFObjectWriter::recordRelocation(const MCFragment &F,
   // specific conditions, unless it's a .reloc directive, which disables
   // STT_SECTION adjustment.
   const MCTargetOptions &TO = Ctx.getTargetOptions();
-  bool UseSectionSym = SymA && SymA->getBinding() == ELF::STB_LOCAL &&
+  // An absolute symbol (one set to a constant) has no section symbol to stand
+  // for it, so a relocation against it keeps the symbol.
+  bool UseSectionSym = SymA && SecA && SymA->getBinding() == ELF::STB_LOCAL &&
                        !SymA->isUndefined() &&
                        !mc::isRelocRelocation(Fixup.getKind());
   if (UseSectionSym) {
