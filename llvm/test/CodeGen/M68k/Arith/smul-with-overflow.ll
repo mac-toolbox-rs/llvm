@@ -5,17 +5,41 @@
 define zeroext i8 @smul_i8(i8 signext %a, i8 signext %b) nounwind ssp {
 ; M68000-LABEL: smul_i8:
 ; M68000:       ; %bb.0: ; %entry
-; M68000-NEXT:    move.b (7,%sp), %d0
 ; M68000-NEXT:    move.b (11,%sp), %d1
+; M68000-NEXT:    ext.w %d1
+; M68000-NEXT:    ext.l %d1
+; M68000-NEXT:    move.b (7,%sp), %d0
+; M68000-NEXT:    ext.w %d0
+; M68000-NEXT:    ext.l %d0
 ; M68000-NEXT:    muls %d1, %d0
+; M68000-NEXT:    move.w %d0, %d1
+; M68000-NEXT:    ext.w %d1
+; M68000-NEXT:    ext.l %d1
+; M68000-NEXT:    cmp.l %d1, %d0
+; M68000-NEXT:    beq .LBB0_2
+; M68000-NEXT:  ; %bb.1:
+; M68000-NEXT:    moveq #42, %d0
+; M68000-NEXT:  .LBB0_2: ; %entry
 ; M68000-NEXT:    and.l #255, %d0
 ; M68000-NEXT:    rts
 ;
 ; M68020-LABEL: smul_i8:
 ; M68020:       ; %bb.0: ; %entry
-; M68020-NEXT:    move.b (7,%sp), %d0
 ; M68020-NEXT:    move.b (11,%sp), %d1
+; M68020-NEXT:    ext.w %d1
+; M68020-NEXT:    ext.l %d1
+; M68020-NEXT:    move.b (7,%sp), %d0
+; M68020-NEXT:    ext.w %d0
+; M68020-NEXT:    ext.l %d0
 ; M68020-NEXT:    muls %d1, %d0
+; M68020-NEXT:    move.w %d0, %d1
+; M68020-NEXT:    ext.w %d1
+; M68020-NEXT:    ext.l %d1
+; M68020-NEXT:    cmp.l %d1, %d0
+; M68020-NEXT:    beq .LBB0_2
+; M68020-NEXT:  ; %bb.1:
+; M68020-NEXT:    moveq #42, %d0
+; M68020-NEXT:  .LBB0_2: ; %entry
 ; M68020-NEXT:    and.l #255, %d0
 ; M68020-NEXT:    rts
 entry:
@@ -29,12 +53,42 @@ entry:
 define zeroext i8 @smul_i8_no_ovf(i8 signext %a, i8 signext %b) nounwind ssp {
 ; M68000-LABEL: smul_i8_no_ovf:
 ; M68000:       ; %bb.0: ; %entry
+; M68000-NEXT:    move.b (11,%sp), %d1
+; M68000-NEXT:    ext.w %d1
+; M68000-NEXT:    ext.l %d1
+; M68000-NEXT:    move.b (7,%sp), %d0
+; M68000-NEXT:    ext.w %d0
+; M68000-NEXT:    ext.l %d0
+; M68000-NEXT:    muls %d1, %d0
+; M68000-NEXT:    move.w %d0, %d1
+; M68000-NEXT:    ext.w %d1
+; M68000-NEXT:    ext.l %d1
+; M68000-NEXT:    cmp.l %d1, %d0
+; M68000-NEXT:    bne .LBB1_2
+; M68000-NEXT:  ; %bb.1: ; %entry
 ; M68000-NEXT:    moveq #42, %d0
+; M68000-NEXT:  .LBB1_2: ; %entry
+; M68000-NEXT:    and.l #255, %d0
 ; M68000-NEXT:    rts
 ;
 ; M68020-LABEL: smul_i8_no_ovf:
 ; M68020:       ; %bb.0: ; %entry
+; M68020-NEXT:    move.b (11,%sp), %d1
+; M68020-NEXT:    ext.w %d1
+; M68020-NEXT:    ext.l %d1
+; M68020-NEXT:    move.b (7,%sp), %d0
+; M68020-NEXT:    ext.w %d0
+; M68020-NEXT:    ext.l %d0
+; M68020-NEXT:    muls %d1, %d0
+; M68020-NEXT:    move.w %d0, %d1
+; M68020-NEXT:    ext.w %d1
+; M68020-NEXT:    ext.l %d1
+; M68020-NEXT:    cmp.l %d1, %d0
+; M68020-NEXT:    bne .LBB1_2
+; M68020-NEXT:  ; %bb.1: ; %entry
 ; M68020-NEXT:    moveq #42, %d0
+; M68020-NEXT:  .LBB1_2: ; %entry
+; M68020-NEXT:    and.l #255, %d0
 ; M68020-NEXT:    rts
 entry:
   %smul = tail call { i8, i1 } @llvm.smul.with.overflow.i8(i8 %a, i8 %b)
@@ -49,9 +103,16 @@ declare { i8, i1 } @llvm.smul.with.overflow.i8(i8, i8) nounwind readnone
 define zeroext i16 @smul_i16(i16 signext %a, i16 signext %b) nounwind ssp {
 ; M68000-LABEL: smul_i16:
 ; M68000:       ; %bb.0: ; %entry
-; M68000-NEXT:    move.w (6,%sp), %d0
 ; M68000-NEXT:    move.w (10,%sp), %d1
+; M68000-NEXT:    move.w (6,%sp), %d0
 ; M68000-NEXT:    muls %d1, %d0
+; M68000-NEXT:    move.l %d0, %d1
+; M68000-NEXT:    ext.l %d1
+; M68000-NEXT:    cmp.l %d1, %d0
+; M68000-NEXT:    beq .LBB2_2
+; M68000-NEXT:  ; %bb.1:
+; M68000-NEXT:    moveq #42, %d0
+; M68000-NEXT:  .LBB2_2: ; %entry
 ; M68000-NEXT:    swap %d0
 ; M68000-NEXT:    clr.w %d0
 ; M68000-NEXT:    swap %d0
@@ -59,9 +120,16 @@ define zeroext i16 @smul_i16(i16 signext %a, i16 signext %b) nounwind ssp {
 ;
 ; M68020-LABEL: smul_i16:
 ; M68020:       ; %bb.0: ; %entry
-; M68020-NEXT:    move.w (6,%sp), %d0
 ; M68020-NEXT:    move.w (10,%sp), %d1
+; M68020-NEXT:    move.w (6,%sp), %d0
 ; M68020-NEXT:    muls %d1, %d0
+; M68020-NEXT:    move.l %d0, %d1
+; M68020-NEXT:    ext.l %d1
+; M68020-NEXT:    cmp.l %d1, %d0
+; M68020-NEXT:    beq .LBB2_2
+; M68020-NEXT:  ; %bb.1:
+; M68020-NEXT:    moveq #42, %d0
+; M68020-NEXT:  .LBB2_2: ; %entry
 ; M68020-NEXT:    and.l #65535, %d0
 ; M68020-NEXT:    rts
 entry:
@@ -73,6 +141,123 @@ entry:
 }
 
 declare { i16, i1 } @llvm.smul.with.overflow.i16(i16, i16) nounwind readnone
+
+; The overflow bit of an 8- or 16-bit multiply comes from the 32-bit product
+; of muls.w or mulu.w, whose V flag is always clear.
+define i1 @smul_i8_ovf(i8 %a, i8 %b) nounwind {
+; M68000-LABEL: smul_i8_ovf:
+; M68000:       ; %bb.0: ; %entry
+; M68000-NEXT:    move.b (11,%sp), %d0
+; M68000-NEXT:    ext.w %d0
+; M68000-NEXT:    ext.l %d0
+; M68000-NEXT:    move.b (7,%sp), %d1
+; M68000-NEXT:    ext.w %d1
+; M68000-NEXT:    ext.l %d1
+; M68000-NEXT:    muls %d0, %d1
+; M68000-NEXT:    move.w %d1, %d0
+; M68000-NEXT:    ext.w %d0
+; M68000-NEXT:    ext.l %d0
+; M68000-NEXT:    cmp.l %d0, %d1
+; M68000-NEXT:    sne %d0
+; M68000-NEXT:    rts
+;
+; M68020-LABEL: smul_i8_ovf:
+; M68020:       ; %bb.0: ; %entry
+; M68020-NEXT:    move.b (11,%sp), %d0
+; M68020-NEXT:    ext.w %d0
+; M68020-NEXT:    ext.l %d0
+; M68020-NEXT:    move.b (7,%sp), %d1
+; M68020-NEXT:    ext.w %d1
+; M68020-NEXT:    ext.l %d1
+; M68020-NEXT:    muls %d0, %d1
+; M68020-NEXT:    move.w %d1, %d0
+; M68020-NEXT:    ext.w %d0
+; M68020-NEXT:    ext.l %d0
+; M68020-NEXT:    cmp.l %d0, %d1
+; M68020-NEXT:    sne %d0
+; M68020-NEXT:    rts
+entry:
+  %r = tail call { i8, i1 } @llvm.smul.with.overflow.i8(i8 %a, i8 %b)
+  %o = extractvalue { i8, i1 } %r, 1
+  ret i1 %o
+}
+
+define i1 @smul_i16_ovf(i16 %a, i16 %b) nounwind {
+; M68000-LABEL: smul_i16_ovf:
+; M68000:       ; %bb.0: ; %entry
+; M68000-NEXT:    move.w (10,%sp), %d0
+; M68000-NEXT:    move.w (6,%sp), %d1
+; M68000-NEXT:    muls %d0, %d1
+; M68000-NEXT:    move.l %d1, %d0
+; M68000-NEXT:    ext.l %d0
+; M68000-NEXT:    cmp.l %d0, %d1
+; M68000-NEXT:    sne %d0
+; M68000-NEXT:    rts
+;
+; M68020-LABEL: smul_i16_ovf:
+; M68020:       ; %bb.0: ; %entry
+; M68020-NEXT:    move.w (10,%sp), %d0
+; M68020-NEXT:    move.w (6,%sp), %d1
+; M68020-NEXT:    muls %d0, %d1
+; M68020-NEXT:    move.l %d1, %d0
+; M68020-NEXT:    ext.l %d0
+; M68020-NEXT:    cmp.l %d0, %d1
+; M68020-NEXT:    sne %d0
+; M68020-NEXT:    rts
+entry:
+  %r = tail call { i16, i1 } @llvm.smul.with.overflow.i16(i16 %a, i16 %b)
+  %o = extractvalue { i16, i1 } %r, 1
+  ret i1 %o
+}
+
+define i16 @smul_i16_br(i16 %a, i16 %b) nounwind {
+; M68000-LABEL: smul_i16_br:
+; M68000:       ; %bb.0: ; %entry
+; M68000-NEXT:    move.w (10,%sp), %d1
+; M68000-NEXT:    move.w (6,%sp), %d0
+; M68000-NEXT:    muls %d1, %d0
+; M68000-NEXT:    move.l %d0, %d1
+; M68000-NEXT:    ext.l %d1
+; M68000-NEXT:    cmp.l %d1, %d0
+; M68000-NEXT:    sne %d1
+; M68000-NEXT:    and.b #1, %d1
+; M68000-NEXT:    cmpi.b #0, %d1
+; M68000-NEXT:    beq .LBB5_2
+; M68000-NEXT:  ; %bb.1: ; %overflow
+; M68000-NEXT:    moveq #-1, %d0
+; M68000-NEXT:    rts
+; M68000-NEXT:  .LBB5_2: ; %done
+; M68000-NEXT:    ; kill: def $wd0 killed $wd0 killed $d0
+; M68000-NEXT:    rts
+;
+; M68020-LABEL: smul_i16_br:
+; M68020:       ; %bb.0: ; %entry
+; M68020-NEXT:    move.w (10,%sp), %d1
+; M68020-NEXT:    move.w (6,%sp), %d0
+; M68020-NEXT:    muls %d1, %d0
+; M68020-NEXT:    move.l %d0, %d1
+; M68020-NEXT:    ext.l %d1
+; M68020-NEXT:    cmp.l %d1, %d0
+; M68020-NEXT:    sne %d1
+; M68020-NEXT:    and.b #1, %d1
+; M68020-NEXT:    cmpi.b #0, %d1
+; M68020-NEXT:    beq .LBB5_2
+; M68020-NEXT:  ; %bb.1: ; %overflow
+; M68020-NEXT:    moveq #-1, %d0
+; M68020-NEXT:    rts
+; M68020-NEXT:  .LBB5_2: ; %done
+; M68020-NEXT:    ; kill: def $wd0 killed $wd0 killed $d0
+; M68020-NEXT:    rts
+entry:
+  %r = tail call { i16, i1 } @llvm.smul.with.overflow.i16(i16 %a, i16 %b)
+  %o = extractvalue { i16, i1 } %r, 1
+  br i1 %o, label %overflow, label %done
+overflow:
+  ret i16 -1
+done:
+  %v = extractvalue { i16, i1 } %r, 0
+  ret i16 %v
+}
 
 declare i32 @printf(ptr, ...) nounwind
 declare {i32, i1} @llvm.smul.with.overflow.i32(i32, i32)
@@ -98,20 +283,20 @@ define fastcc i1 @test1(i32 %v1, i32 %v2) nounwind {
 ; M68000-NEXT:    cmp.l %d3, %d0
 ; M68000-NEXT:    sne %d0
 ; M68000-NEXT:    cmpi.b #0, %d0
-; M68000-NEXT:    beq .LBB3_1
+; M68000-NEXT:    beq .LBB6_1
 ; M68000-NEXT:  ; %bb.2: ; %overflow
 ; M68000-NEXT:    lea (no,%pc), %a0
 ; M68000-NEXT:    move.l %a0, (%sp)
 ; M68000-NEXT:    jsr printf
 ; M68000-NEXT:    clr.b %d0
-; M68000-NEXT:    bra .LBB3_3
-; M68000-NEXT:  .LBB3_1: ; %normal
+; M68000-NEXT:    bra .LBB6_3
+; M68000-NEXT:  .LBB6_1: ; %normal
 ; M68000-NEXT:    move.l %d1, (4,%sp)
 ; M68000-NEXT:    lea (ok,%pc), %a0
 ; M68000-NEXT:    move.l %a0, (%sp)
 ; M68000-NEXT:    jsr printf
 ; M68000-NEXT:    moveq #1, %d0
-; M68000-NEXT:  .LBB3_3: ; %overflow
+; M68000-NEXT:  .LBB6_3: ; %overflow
 ; M68000-NEXT:    movem.l (20,%sp), %d2-%d3 ; 12-byte Folded Reload
 ; M68000-NEXT:    adda.l #28, %sp
 ; M68000-NEXT:    rts
@@ -120,7 +305,7 @@ define fastcc i1 @test1(i32 %v1, i32 %v2) nounwind {
 ; M68020:       ; %bb.0: ; %entry
 ; M68020-NEXT:    suba.l #12, %sp
 ; M68020-NEXT:    muls.l %d1, %d0
-; M68020-NEXT:    bvc .LBB3_1
+; M68020-NEXT:    bvc .LBB6_1
 ; M68020-NEXT:  ; %bb.2: ; %overflow
 ; M68020-NEXT:    lea (no,%pc), %a0
 ; M68020-NEXT:    move.l %a0, (%sp)
@@ -128,7 +313,7 @@ define fastcc i1 @test1(i32 %v1, i32 %v2) nounwind {
 ; M68020-NEXT:    clr.b %d0
 ; M68020-NEXT:    adda.l #12, %sp
 ; M68020-NEXT:    rts
-; M68020-NEXT:  .LBB3_1: ; %normal
+; M68020-NEXT:  .LBB6_1: ; %normal
 ; M68020-NEXT:    move.l %d0, (4,%sp)
 ; M68020-NEXT:    lea (ok,%pc), %a0
 ; M68020-NEXT:    move.l %a0, (%sp)
@@ -170,20 +355,20 @@ define fastcc i1 @test2(i32 %v1, i32 %v2) nounwind {
 ; M68000-NEXT:    sne %d0
 ; M68000-NEXT:    and.b #1, %d0
 ; M68000-NEXT:    cmpi.b #0, %d0
-; M68000-NEXT:    beq .LBB4_3
+; M68000-NEXT:    beq .LBB7_3
 ; M68000-NEXT:  ; %bb.1: ; %overflow
 ; M68000-NEXT:    lea (no,%pc), %a0
 ; M68000-NEXT:    move.l %a0, (%sp)
 ; M68000-NEXT:    jsr printf
 ; M68000-NEXT:    clr.b %d0
-; M68000-NEXT:    bra .LBB4_2
-; M68000-NEXT:  .LBB4_3: ; %normal
+; M68000-NEXT:    bra .LBB7_2
+; M68000-NEXT:  .LBB7_3: ; %normal
 ; M68000-NEXT:    move.l %d1, (4,%sp)
 ; M68000-NEXT:    lea (ok,%pc), %a0
 ; M68000-NEXT:    move.l %a0, (%sp)
 ; M68000-NEXT:    jsr printf
 ; M68000-NEXT:    moveq #1, %d0
-; M68000-NEXT:  .LBB4_2: ; %overflow
+; M68000-NEXT:  .LBB7_2: ; %overflow
 ; M68000-NEXT:    movem.l (20,%sp), %d2-%d3 ; 12-byte Folded Reload
 ; M68000-NEXT:    adda.l #28, %sp
 ; M68000-NEXT:    rts
@@ -195,7 +380,7 @@ define fastcc i1 @test2(i32 %v1, i32 %v2) nounwind {
 ; M68020-NEXT:    svs %d1
 ; M68020-NEXT:    and.b #1, %d1
 ; M68020-NEXT:    cmpi.b #0, %d1
-; M68020-NEXT:    beq .LBB4_2
+; M68020-NEXT:    beq .LBB7_2
 ; M68020-NEXT:  ; %bb.1: ; %overflow
 ; M68020-NEXT:    lea (no,%pc), %a0
 ; M68020-NEXT:    move.l %a0, (%sp)
@@ -203,7 +388,7 @@ define fastcc i1 @test2(i32 %v1, i32 %v2) nounwind {
 ; M68020-NEXT:    clr.b %d0
 ; M68020-NEXT:    adda.l #12, %sp
 ; M68020-NEXT:    rts
-; M68020-NEXT:  .LBB4_2: ; %normal
+; M68020-NEXT:  .LBB7_2: ; %normal
 ; M68020-NEXT:    move.l %d0, (4,%sp)
 ; M68020-NEXT:    lea (ok,%pc), %a0
 ; M68020-NEXT:    move.l %a0, (%sp)

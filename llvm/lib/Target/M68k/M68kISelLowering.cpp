@@ -1816,21 +1816,32 @@ static void lowerOverflowArithmetic(SDValue Op, SelectionDAG &DAG,
   SDValue RHS = N->getOperand(1);
   SDLoc DL(Op);
 
-  unsigned TruncOp = 0;
-  auto PromoteMULO = [&](unsigned ExtOp) {
-    // We don't have 8-bit multiplications, so promote i8 version of U/SMULO
-    // to i16.
-    // Ideally this should be done by legalizer but sadly there is no promotion
-    // rule for U/SMULO at this moment.
-    if (VT == MVT::i8) {
-      LHS = DAG.getNode(ExtOp, DL, MVT::i16, LHS);
-      RHS = DAG.getNode(ExtOp, DL, MVT::i16, RHS);
-      VT = MVT::i16;
-      TruncOp = ISD::TRUNCATE;
-    }
-  };
+  if ((Op.getOpcode() == ISD::SMULO || Op.getOpcode() == ISD::UMULO) &&
+      VT != MVT::i32) {
+    // MULS.W and MULU.W give the whole 32-bit product of two 16-bit
+    // operands, but their V flag is always clear. Multiply the operands as
+    // 16-bit values (an 8-bit one extended), and compare the product with
+    // its low part extended back: they differ exactly when the product does
+    // not fit.
+    bool Signed = Op.getOpcode() == ISD::SMULO;
+    // The multiply reads only the low word of each operand.
+    unsigned ExtOp = VT == MVT::i16 ? ISD::ANY_EXTEND
+                     : Signed       ? ISD::SIGN_EXTEND
+                                    : ISD::ZERO_EXTEND;
+    LHS = DAG.getNode(ExtOp, DL, MVT::i32, LHS);
+    RHS = DAG.getNode(ExtOp, DL, MVT::i32, RHS);
+    SDValue Prod = DAG.getNode(Signed ? M68kISD::MULS16 : M68kISD::MULU16, DL,
+                               MVT::i32, LHS, RHS);
+    Result = DAG.getNode(ISD::TRUNCATE, DL, VT, Prod);
+    SDValue Back =
+        Signed ? DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i32, Prod,
+                             DAG.getValueType(VT))
+               : DAG.getZeroExtendInReg(Prod, DL, VT);
+    CCR = DAG.getNode(M68kISD::CMP, DL, MVT::i8, Back, Prod);
+    CC = M68k::COND_NE;
+    return;
+  }
 
-  bool NoOverflow = false;
   unsigned BaseOp = 0;
   switch (Op.getOpcode()) {
   default:
@@ -1852,36 +1863,21 @@ static void lowerOverflowArithmetic(SDValue Op, SelectionDAG &DAG,
     CC = M68k::COND_CS;
     break;
   case ISD::UMULO:
-    PromoteMULO(ISD::ZERO_EXTEND);
-    NoOverflow = VT != MVT::i32;
-    BaseOp = NoOverflow ? (unsigned)ISD::MUL : (unsigned)M68kISD::UMUL;
+    // MULU.L (68020) sets V when the product does not fit in 32 bits.
+    BaseOp = M68kISD::UMUL;
     CC = M68k::COND_VS;
     break;
   case ISD::SMULO:
-    PromoteMULO(ISD::SIGN_EXTEND);
-    NoOverflow = VT != MVT::i32;
-    BaseOp = NoOverflow ? (unsigned)ISD::MUL : (unsigned)M68kISD::SMUL;
+    BaseOp = M68kISD::SMUL;
     CC = M68k::COND_VS;
     break;
   }
 
-  SDVTList VTs;
-  if (NoOverflow)
-    VTs = DAG.getVTList(VT);
-  else
-    // Also sets CCR.
-    VTs = DAG.getVTList(VT, MVT::i8);
-
+  // Also sets CCR.
+  SDVTList VTs = DAG.getVTList(VT, MVT::i8);
   SDValue Arith = DAG.getNode(BaseOp, DL, VTs, LHS, RHS);
   Result = Arith.getValue(0);
-  if (TruncOp)
-    // Right now the only place to truncate is from i16 to i8.
-    Result = DAG.getNode(TruncOp, DL, MVT::i8, Arith);
-
-  if (NoOverflow)
-    CCR = DAG.getConstant(0, DL, N->getValueType(1));
-  else
-    CCR = Arith.getValue(1);
+  CCR = Arith.getValue(1);
 }
 
 SDValue M68kTargetLowering::LowerXALUO(SDValue Op, SelectionDAG &DAG) const {
