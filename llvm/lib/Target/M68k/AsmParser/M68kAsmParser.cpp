@@ -1104,11 +1104,9 @@ ParseStatus M68kAsmParser::parseRegOrMoveMask(OperandVector &Operands) {
         return Error(getLexer().getLoc(),
                      "special registers cannot be used in register masks");
 
-      // A range that runs backwards would wrap the count of new bits around
-      // and name registers outside it.
+      // A range may run backwards, as in GNU as: %d3-%d0 is %d0-%d3.
       if (LastRegisterIndex < FirstRegisterIndex)
-        return Error(getLexer().getLoc(),
-                     "register range must be in ascending order");
+        std::swap(FirstRegisterIndex, LastRegisterIndex);
 
       unsigned NumNewBits = LastRegisterIndex - FirstRegisterIndex + 1;
       uint16_t NewMaskBits = ((1u << NumNewBits) - 1) << FirstRegisterIndex;
