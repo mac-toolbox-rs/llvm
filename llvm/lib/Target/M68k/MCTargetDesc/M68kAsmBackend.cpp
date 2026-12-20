@@ -80,15 +80,17 @@ void M68kAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
 
   unsigned Size = 1 << getFixupKindLog2Size(Fixup.getKind());
   assert(Fixup.getOffset() + Size <= F.getSize() && "Invalid fixup offset!");
-  // Check that uppper bits are either all zeros or all ones.
-  // Specifically ignore overflow/underflow as long as the leakage is
-  // limited to the lower bits. This is to remain compatible with
-  // other assemblers. A resolved PC-relative value is a displacement, which
-  // the CPU sign-extends, so it must fit as a signed value: a displacement of
-  // 0x8000 in a 16-bit field would go backwards.
+  // A value must fit its field as a signed or an unsigned number, as a
+  // literal must (.byte -128 to 255), so that no bits are silently lost:
+  // .byte x with x = -200 later would otherwise be 0x38. A resolved
+  // PC-relative value is a displacement, which the CPU sign-extends, so it
+  // must fit as a signed value: a displacement of 0x8000 in a 16-bit field
+  // would go backwards.
   int64_t SValue = static_cast<int64_t>(Value);
-  bool Fits = IsResolved && Fixup.isPCRel() ? isIntN(Size * 8, SValue)
-                                            : isIntN(Size * 8 + 1, SValue);
+  unsigned Bits = Size * 8;
+  bool Fits = IsResolved && Fixup.isPCRel()
+                  ? isIntN(Bits, SValue)
+                  : isIntN(Bits, SValue) || isUIntN(Bits, Value);
   if (!Fits) {
     getContext().reportError(Fixup.getLoc(), "fixup value out of range");
     return;
