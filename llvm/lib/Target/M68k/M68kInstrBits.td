@@ -58,6 +58,12 @@ class MxBITEnc_I<bits<3> opmode, MxEncMemOp dst_enc, string bitno_name> {
   );
 }
 
+// The bit number of a long word operation on a data register. Its field is
+// a byte, like that of the byte operations on memory: #256 would silently be
+// bit 0.
+let OperandType = "OPERAND_IMMEDIATE", PrintMethod = "printImmediate" in
+def Mxi32bitno : MxOp<i32, MxSize32, "i"> { let ParserMatchClass = MxImm8; }
+
 let Defs = [CCR] in {
 class MxBIT_RR<string MN, bits<3> OPMODE, MxType TYPE>
     : MxInst<(outs), (ins TYPE.ROp:$dst, TYPE.ROp:$bitno),
@@ -66,7 +72,7 @@ class MxBIT_RR<string MN, bits<3> OPMODE, MxType TYPE>
 }
 
 class MxBIT_RI<string MN, bits<3> OPMODE, MxType TYPE>
-    : MxInst<(outs), (ins TYPE.ROp:$dst, TYPE.IOp:$bitno),
+    : MxInst<(outs), (ins TYPE.ROp:$dst, Mxi32bitno:$bitno),
              MN#"\t$bitno, $dst"> {
   let Inst = MxBITEnc_I<OPMODE, MxEncAddrMode_r<"dst">, "bitno">.Value;
 }
@@ -135,7 +141,7 @@ multiclass MxBITPatR<MxInst INSTd, MxInst INSTi, SDNode NODE> {
 def : Pat<(NODE MxType32d.VT:$dst, MxType32d.VT:$bitno),
           (INSTd MxType32d.ROp:$dst, MxType32d.ROp:$bitno)>;
 def : Pat<(NODE MxType32d.VT:$dst, MxType32d.IPat:$bitno),
-          (INSTi MxType32d.ROp:$dst, MxType32d.IOp:$bitno)>;
+          (INSTi MxType32d.ROp:$dst, Mxi32bitno:$bitno)>;
 }
 
 defm : MxBITPatR<BTST32dd, BTST32di, MxBtst>;
