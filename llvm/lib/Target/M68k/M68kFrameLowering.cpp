@@ -590,11 +590,22 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
     // Update the frame offset adjustment.
     MFI.setOffsetAdjustment(-NumBytes);
 
-    BuildMI(MBB, MBBI, DL, TII.get(M68k::LINK16))
-        .addReg(TRI->getSubReg(MachineFramePtr, M68k::MxSubRegIndex16Lo),
-                RegState::Kill)
-        .addImm(-NumBytes)
-        .setMIFlag(MachineInstr::FrameSetup);
+    // link.w takes a frame of up to 32 KB. A larger one takes link.l on the
+    // 68020 and later, and otherwise link.w with no frame and then a stack
+    // adjustment: the immediate of link.w would silently lose its high bits.
+    bool WordLink = isInt<16>(-(int64_t)NumBytes);
+    if (!WordLink && STI.atLeastM68020())
+      BuildMI(MBB, MBBI, DL, TII.get(M68k::LINK32))
+          .addReg(TRI->getSubReg(MachineFramePtr, M68k::MxSubRegIndex16Lo),
+                  RegState::Kill)
+          .addImm(-(int64_t)NumBytes)
+          .setMIFlag(MachineInstr::FrameSetup);
+    else
+      BuildMI(MBB, MBBI, DL, TII.get(M68k::LINK16))
+          .addReg(TRI->getSubReg(MachineFramePtr, M68k::MxSubRegIndex16Lo),
+                  RegState::Kill)
+          .addImm(WordLink ? -(int64_t)NumBytes : 0)
+          .setMIFlag(MachineInstr::FrameSetup);
 
     if (NeedsDwarfCFI) {
       // Mark the place where FP was saved.
@@ -620,6 +631,9 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
       BuildCFI(MBB, MBBI, DL,
                MCCFIInstruction::createDefCfaRegister(nullptr, DwarfFramePtr));
     }
+
+    if (!WordLink && !STI.atLeastM68020())
+      emitSPUpdate(MBB, MBBI, -(int64_t)NumBytes, /*InEpilogue=*/false);
 
     // Mark the FramePtr as live-in in every block. Don't do this again for
     // funclet prologues.
@@ -657,8 +671,11 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
 
   // If there is an SUB32ri of SP immediately before this instruction, merge
   // the two. This can be the case when tail call elimination is enabled and
-  // the callee has more arguments then the caller.
-  NumBytes -= mergeSPUpdates(MBB, MBBI, true);
+  // the callee has more arguments then the caller. With a frame pointer the
+  // locals are already allocated, and a SUB32ri here allocates the rest of a
+  // frame too large for link.w.
+  if (!HasFP)
+    NumBytes -= mergeSPUpdates(MBB, MBBI, true);
 
   // Adjust stack pointer: ESP -= numbytes.
   if (!HasFP)
