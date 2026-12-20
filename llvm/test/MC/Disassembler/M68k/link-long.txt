@@ -1,0 +1,11 @@
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68020 %s 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=M68020
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68000 %s 2>&1 \
+# RUN:   | FileCheck %s --check-prefix=M68000
+
+# link.l is new in the 68020. On the 68000 and 68010 its opcode is not an
+# instruction, and was decoded as link.l.
+
+# M68020: link.l %a6, #65537
+# M68000: warning: invalid instruction encoding
+0x48 0x0e 0x00 0x01 0x00 0x01

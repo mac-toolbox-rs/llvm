@@ -555,6 +555,8 @@ def LINK16 : MxInst<(outs), (ins MxARD16:$src, Mxi16imm:$disp), "link.w\t$src, $
   );
 }
 
+// link.l is new in the 68020.
+let Predicates = [AtLeastM68020] in
 def LINK32 : MxInst<(outs), (ins MxARD16:$src, Mxi32imm:$disp), "link.l\t$src, $disp", []> {
   let Inst = (ascend
     (descend 0b0100100000001, (operand "$src", 3)),
