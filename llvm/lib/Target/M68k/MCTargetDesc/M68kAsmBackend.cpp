@@ -20,6 +20,7 @@
 #include "llvm/BinaryFormat/MachO.h"
 #include "llvm/MC/MCAsmBackend.h"
 #include "llvm/MC/MCAssembler.h"
+#include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCELFObjectWriter.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
@@ -89,9 +90,16 @@ void M68kAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
   // Check that uppper bits are either all zeros or all ones.
   // Specifically ignore overflow/underflow as long as the leakage is
   // limited to the lower bits. This is to remain compatible with
-  // other assemblers.
-  assert(isIntN(Size * 8 + 1, static_cast<int64_t>(Value)) &&
-         "Value does not fit in the Fixup field");
+  // other assemblers. A resolved PC-relative value is a displacement, which
+  // the CPU sign-extends, so it must fit as a signed value: a displacement of
+  // 0x8000 in a 16-bit field would go backwards.
+  int64_t SValue = static_cast<int64_t>(Value);
+  bool Fits = IsResolved && Fixup.isPCRel() ? isIntN(Size * 8, SValue)
+                                            : isIntN(Size * 8 + 1, SValue);
+  if (!Fits) {
+    getContext().reportError(Fixup.getLoc(), "fixup value out of range");
+    return;
+  }
 
   // Write in Big Endian
   for (unsigned i = 0; i != Size; ++i)

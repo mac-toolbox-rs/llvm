@@ -187,7 +187,8 @@ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
 
       if (LabelOffset)
         Expr = MCBinaryExpr::createAdd(
-            Expr, MCConstantExpr::create(LabelOffset, Ctx), Ctx);
+            Expr, MCConstantExpr::create(LabelOffset, Ctx), Ctx,
+            Expr->getLoc());
     }
 
     addFixup(Fixups, InsertByte, Expr, MCFixup::getDataKindForSize(Size / 8),
