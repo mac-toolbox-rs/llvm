@@ -209,7 +209,16 @@ DecodeStatus M68kDisassembler::getInstruction(MCInst &Instr, uint64_t &Size,
                                               ArrayRef<uint8_t> Bytes,
                                               uint64_t Address,
                                               raw_ostream &CStream) const {
-  DecodeStatus Result;
+  // An instruction is at least one word.
+  if (Bytes.size() < 2) {
+    Size = Bytes.size();
+    return DecodeStatus::Fail;
+  }
+
+  // The decoder reads the extension words of the instruction it tries, which
+  // can be past the end of the buffer: an instruction at the end of a section,
+  // or a word that would be a longer instruction if it were whole. Let it read
+  // zeros there, and fail an instruction that does not fit.
   auto MakeUp = [&](APInt &Insn, unsigned InstrBits) {
     unsigned Idx = Insn.getBitWidth() >> 3;
     unsigned RoundUp = alignTo(InstrBits, Align(16));
@@ -217,7 +226,9 @@ DecodeStatus M68kDisassembler::getInstruction(MCInst &Instr, uint64_t &Size,
       Insn = Insn.zext(RoundUp);
     RoundUp = RoundUp >> 3;
     for (; Idx < RoundUp; Idx += 2) {
-      Insn.insertBits(support::endian::read16be(&Bytes[Idx]), Idx * 8, 16);
+      uint16_t Word =
+          Idx + 2 <= Bytes.size() ? support::endian::read16be(&Bytes[Idx]) : 0;
+      Insn.insertBits(Word, Idx * 8, 16);
     }
   };
   APInt Insn(16, support::endian::read16be(Bytes.data()));
@@ -225,10 +236,17 @@ DecodeStatus M68kDisassembler::getInstruction(MCInst &Instr, uint64_t &Size,
   // If we don't do this, disassembler may generate result even
   // the encoding is invalid. We need to let it fail correctly.
   Size = 2;
-  Result = decodeInstruction(DecoderTable80, Instr, Insn, Address, this, STI,
-                             MakeUp);
-  if (Result == DecodeStatus::Success)
-    Size = InstrLenTable[Instr.getOpcode()] >> 3;
+  DecodeStatus Result = decodeInstruction(DecoderTable80, Instr, Insn, Address,
+                                          this, STI, MakeUp);
+  if (Result != DecodeStatus::Success)
+    return Result;
+
+  uint64_t Length = InstrLenTable[Instr.getOpcode()] >> 3;
+  if (Length > Bytes.size()) {
+    Instr.clear();
+    return DecodeStatus::Fail;
+  }
+  Size = Length;
   return Result;
 }
 
