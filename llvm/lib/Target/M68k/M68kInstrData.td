@@ -332,7 +332,8 @@ class MxMOVEM_MR<MxType TYPE, bit SIZE_ENC,
   let Inst = MxMOVEMEncoding<MEM_ENC, SIZE_ENC, MxMOVEM_MR, "mask">.Value;
 }
 
-foreach AM = MxMoveDstAMs in {
+// Registers to memory: not (An)+.
+foreach AM = !filter(am, MxMoveDstAMs, !ne(am, "o")) in {
   foreach TYPE = [MxType16, MxType32] in
   def MOVM # TYPE.Size # AM # m # TYPE.Postfix
       : MxMOVEM_MR<TYPE, !if(!eq(TYPE, MxType16), MxMOVEM_W, MxMOVEM_L),
@@ -350,13 +351,13 @@ class MxMOVEM_RM<MxType TYPE, bit SIZE_ENC,
   let Inst = MxMOVEMEncoding<MEM_ENC, SIZE_ENC, MxMOVEM_RM, "mask">.Value;
 }
 
-foreach AM = MxMoveSrcAMs in {
+// Memory to registers: not -(An).
+foreach AM = !filter(am, MxMoveSrcAMs, !ne(am, "e")) in {
   foreach TYPE = [MxType16, MxType32] in
   def MOVM # TYPE.Size # m # AM # TYPE.Postfix
       : MxMOVEM_RM<TYPE, !if(!eq(TYPE, MxType16), MxMOVEM_W, MxMOVEM_L),
                    !cast<MxOpBundle>("MxOp"#TYPE.Size#"AddrMode_"#AM).Op,
-                   !cast<MxEncMemOp>("MxMoveSrcOpEnc_"#AM),
-                   !if(!eq(AM, "e"), MxInverseMoveMask, MxMoveMask)>;
+                   !cast<MxEncMemOp>("MxMoveSrcOpEnc_"#AM), MxMoveMask>;
 } // foreach AM
 
 // Pseudo versions. These a required by virtual register spill/restore since

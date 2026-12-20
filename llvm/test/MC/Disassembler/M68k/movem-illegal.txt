@@ -1,0 +1,8 @@
+# RUN: llvm-mc -disassemble -triple m68k %s 2>&1 | FileCheck %s
+
+# movem.l %d0-%d1, (%sp)+ and movem.l -(%sp), %d0-%d1 are illegal.
+# CHECK: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x48 0xdf 0x00 0x03
+# CHECK: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x4c 0xe7 0xc0 0x00
+# CHECK-NOT: movem
