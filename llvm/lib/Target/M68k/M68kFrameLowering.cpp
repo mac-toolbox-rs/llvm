@@ -24,6 +24,7 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
 #include "llvm/Support/Alignment.h"
@@ -840,6 +841,15 @@ void M68kFrameLowering::emitEpilogue(MachineFunction &MF,
       emitSPUpdate(MBB, MBBI, Offset, /*InEpilogue=*/true);
     }
   }
+}
+
+void M68kFrameLowering::processFunctionBeforeFrameFinalized(
+    MachineFunction &MF, RegScavenger *RS) const {
+  if (!RS || !TRI->requiresFrameIndexScavenging(MF))
+    return;
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  RS->addScavengingFrameIndex(
+      MFI.CreateSpillStackObject(SlotSize, Align(SlotSize)));
 }
 
 void M68kFrameLowering::determineCalleeSaves(MachineFunction &MF,
