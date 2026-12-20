@@ -525,8 +525,7 @@ void M68kOperand::addARIPIOperands(MCInst &Inst, unsigned N) const {
 // PCD
 bool M68kOperand::isPCD() const {
   return isMemOp() && MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacement &&
-         MemOp.OuterReg == M68k::PC && !MemOp.AtLeast68020 &&
-         isDispInRange<16>(MemOp.OuterDisp);
+         MemOp.OuterReg == M68k::PC && isDispInRange<16>(MemOp.OuterDisp);
 }
 void M68kOperand::addPCDOperands(MCInst &Inst, unsigned N) const {
   M68kOperand::addExpr(Inst, MemOp.OuterDisp);
@@ -537,7 +536,7 @@ bool M68kOperand::isPCI() const {
   return isMemOp() &&
          MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex &&
          MemOp.OuterReg == M68k::PC && MemOp.Scale == 1 &&
-         !MemOp.AtLeast68020 && isBriefIndexRegister(MemOp.InnerReg) &&
+         isBriefIndexRegister(MemOp.InnerReg) &&
          isDispInRange<8>(MemOp.OuterDisp);
 }
 void M68kOperand::addPCIOperands(MCInst &Inst, unsigned N) const {
@@ -546,13 +545,20 @@ void M68kOperand::addPCIOperands(MCInst &Inst, unsigned N) const {
 }
 
 // PCIBD
-// We use this to capture all PCI and PCD addressing modes on M68020+.
-// In order to leverage the large displacement size.
+// The full format of the 68020 (lea and jsr): a PC-relative operand with a
+// scale, or with a displacement that is not known yet (which gets 32 bits) or
+// does not fit (d16,PC) or (d8,PC,Xn). A constant displacement that fits
+// takes those shorter modes, which are also all that other instructions have.
 bool M68kOperand::isPCIBD() const {
-  return isMemOp() && MemOp.AtLeast68020 &&
-         (MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex ||
-          MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacement) &&
-         MemOp.OuterReg == M68k::PC;
+  if (!isMemOp() || !MemOp.AtLeast68020 || MemOp.OuterReg != M68k::PC)
+    return false;
+  int64_t Value;
+  bool IsConst = MemOp.OuterDisp->evaluateAsAbsolute(Value);
+  if (MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacement)
+    return !IsConst || !isInt<16>(Value);
+  if (MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex)
+    return MemOp.Scale != 1 || !IsConst || !isInt<8>(Value);
+  return false;
 }
 bool M68kOperand::isPCIBD32() const {
   return isPCIBD() &&

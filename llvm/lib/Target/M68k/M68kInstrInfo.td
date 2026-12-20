@@ -419,8 +419,11 @@ def MxAL32     : MxMemOp<(ops OtherVT), MxSize32, "b", "printAL32Mem", MxAbsAddr
 
 def MxPCD   : MxOpClass<"PCD">;
 def MxPCI   : MxOpClass<"PCI">;
+// The full format of the 68020 (lea and jsr) takes what the brief modes
+// cannot: a scale, or a displacement that does not fit them or is not known
+// yet. As their subclass, it is tried first.
 let RenderMethod = "addPCIBDOperands" in {
-def MxPCIBD32Class : MxOpClass<"PCIBD32">;
+def MxPCIBD32Class : MxOpClass<"PCIBD32", [MxPCD, MxPCI]>;
 def MxPCIBD16Class : MxOpClass<"PCIBD16", [MxPCIBD32Class]>;
 }
 
