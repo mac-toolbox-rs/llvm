@@ -509,10 +509,10 @@ void M68kOperand::addARIDOperands(MCInst &Inst, unsigned N) const {
   Inst.addOperand(MCOperand::createReg(MemOp.OuterReg));
 }
 
-// The index register of a brief extension word: a data or address register,
+// The index register of an extension word: a data or address register,
 // as a word or a long. Any other register (SR, CCR, PC, an FP register) has no
 // number to put in the extension word.
-static bool isBriefIndexRegister(MCRegister Reg) {
+static bool isIndexRegister(MCRegister Reg) {
   return M68k::XR32RegClass.contains(Reg) || M68k::XR16RegClass.contains(Reg);
 }
 
@@ -521,7 +521,7 @@ bool M68kOperand::isARII() const {
   return isMemOp() &&
          MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex &&
          M68k::AR32RegClass.contains(MemOp.OuterReg) && MemOp.Scale == 1 &&
-         isBriefIndexRegister(MemOp.InnerReg) &&
+         isIndexRegister(MemOp.InnerReg) &&
          isDispInRange<8>(MemOp.OuterDisp);
 }
 void M68kOperand::addARIIOperands(MCInst &Inst, unsigned N) const {
@@ -562,7 +562,7 @@ bool M68kOperand::isPCI() const {
   return isMemOp() &&
          MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex &&
          MemOp.OuterReg == M68k::PC && MemOp.Scale == 1 &&
-         isBriefIndexRegister(MemOp.InnerReg) &&
+         isIndexRegister(MemOp.InnerReg) &&
          isDispInRange<8>(MemOp.OuterDisp);
 }
 void M68kOperand::addPCIOperands(MCInst &Inst, unsigned N) const {
@@ -582,15 +582,18 @@ bool M68kOperand::isPCIBD() const {
   bool IsConst = MemOp.OuterDisp->evaluateAsAbsolute(Value);
   if (MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacement)
     return !IsConst || !isInt<16>(Value);
+  // The index must be a data or address register, as in the brief format.
+  // Any other register, or none, would be encoded as a suppressed index.
   if (MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex)
-    return MemOp.Scale != 1 || !IsConst || !isInt<8>(Value);
+    return isIndexRegister(MemOp.InnerReg) &&
+           (MemOp.Scale != 1 || !IsConst || !isInt<8>(Value));
   return false;
 }
 bool M68kOperand::isPCIBD32() const {
   return isPCIBD() &&
-         // If InnerReg is NoReg, this is essentially a PCD with larger
+         // An operand with no index is essentially a PCD with a larger
          // displacement.
-         (!MemOp.InnerReg.isValid() ||
+         (MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacement ||
           getM68kMCRegisterClass(M68k::XR32RegClassID)
               .contains(MemOp.InnerReg));
 }
@@ -833,6 +836,7 @@ ParseStatus M68kAsmParser::parseRegister(MCRegister &RegNo,
                                          bool WithSizeSuffix) {
   bool HasPercent = false;
   AsmToken PercentToken;
+  SMLoc StartLoc = getTok().getLoc();
 
   LLVM_DEBUG(dbgs() << "parseRegister "; getTok().dump(dbgs()); dbgs() << "\n");
 
@@ -865,8 +869,16 @@ ParseStatus M68kAsmParser::parseRegister(MCRegister &RegNo,
     }
     return ParseStatus::NoMatch;
   }
-  if (RegSize == 2)
-    RegNo = MRI->getSubReg(RegNo, M68k::MxSubRegIndex16Lo);
+  if (RegSize == 2) {
+    // Only a data or address register has a low word to use as a word index.
+    // SR, CCR, PC and the FP registers have none, and an index of NoReg would
+    // be read as no index at all: (sym,%pc,%sr.w) would become (sym,%pc).
+    MCRegister WordReg = MRI->getSubReg(RegNo, M68k::MxSubRegIndex16Lo);
+    if (!WordReg)
+      return Error(StartLoc, "only a data or address register can be a word "
+                           "index");
+    RegNo = WordReg;
+  }
 
   Parser.Lex();
   return ParseStatus::Success;
