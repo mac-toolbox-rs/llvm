@@ -1,6 +1,6 @@
 ; RUN: llvm-mc -triple=m68k -motorola-integers -show-encoding %s | FileCheck %s
 
-; CHECK:      cmpi.b  #0, $ffffffff
+; CHECK:      cmpi.b  #0, $ffffffff{{ }}
 ; CHECK-SAME: encoding: [0x0c,0x39,0x00,0x00,0xff,0xff,0xff,0xff]
 cmpi.b	#0, $ffffffffffffffff
 ; CHECK:      cmpi.b  #-1, $0
