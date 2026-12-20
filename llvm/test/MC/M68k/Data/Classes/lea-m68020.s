@@ -1,7 +1,8 @@
 ; RUN: llvm-mc -triple=m68k -mattr=+isa-68020 -show-encoding %s | FileCheck %s
 
+; A displacement that fits the brief format takes it.
 lea     (0,%pc,%d0), %a0
-; CHECK: lea	(0,%pc,%d0.L), %a0              ; encoding: [0x41,0xfb,0x09,0x30,0x00,0x00,0x00,0x00]
+; CHECK: lea	(0,%pc,%d0), %a0                ; encoding: [0x41,0xfb,0x08,0x00]
 
 lea     (70000,%pc,%d0*8), %a0
 ; CHECK: lea	(70000,%pc,%d0.L*8), %a0        ; encoding: [0x41,0xfb,0x0f,0x30,0x00,0x01,0x11,0x70]
