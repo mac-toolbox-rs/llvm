@@ -59,6 +59,11 @@ class M68kMCCodeEmitter : public MCCodeEmitter {
                       APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
                       const MCSubtargetInfo &STI) const;
 
+  void encodePCRelBaseDisp(const MCInst &MI, unsigned OpIdx,
+                           unsigned InsertPos, APInt &Value,
+                           SmallVectorImpl<MCFixup> &Fixups,
+                           const MCSubtargetInfo &STI) const;
+
   void encodeFPSYSSelect(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
                          APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
                          const MCSubtargetInfo &STI) const;
@@ -194,6 +199,26 @@ void M68kMCCodeEmitter::encodePCRelImm(const MCInst &MI, unsigned OpIdx,
     addFixup(Fixups, InsertByte, Expr, MCFixup::getDataKindForSize(Size / 8),
              true);
   }
+}
+
+// The base displacement of the full extension format, PC-relative: the PC
+// is the address of the extension word, the word before the displacement.
+// A fixup is relative to its own address, so it is 2 more than that.
+void M68kMCCodeEmitter::encodePCRelBaseDisp(const MCInst &MI, unsigned OpIdx,
+                                            unsigned InsertPos, APInt &Value,
+                                            SmallVectorImpl<MCFixup> &Fixups,
+                                            const MCSubtargetInfo &STI) const {
+  const MCOperand &MCO = MI.getOperand(OpIdx);
+  if (MCO.isImm()) {
+    Value |= M68k::swapWord<uint32_t>(static_cast<uint32_t>(MCO.getImm()));
+    return;
+  }
+  assert(MCO.isExpr() && "unexpected operand of a base displacement");
+  const MCExpr *Expr = MCO.getExpr();
+  Expr = MCBinaryExpr::createAdd(Expr, MCConstantExpr::create(2, Ctx), Ctx,
+                                 Expr->getLoc());
+  addFixup(Fixups, getBytePosition<32>(InsertPos), Expr,
+           MCFixup::getDataKindForSize(4), true);
 }
 
 void M68kMCCodeEmitter::encodeFPSYSSelect(const MCInst &MI, unsigned OpIdx,
