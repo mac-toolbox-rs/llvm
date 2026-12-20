@@ -133,6 +133,17 @@ static DecodeStatus DecodeShiftImm(MCInst &Inst, uint64_t Imm, uint64_t Address,
   return DecodeStatus::Success;
 }
 
+// The register mask of movem with a predecrement operand is in the opposite
+// order, bit 0 for %a7 to bit 15 for %d0. The MCInst holds it in the usual
+// order, bit 0 for %d0, as M68kMCCodeEmitter::encodeInverseMoveMask expects.
+static DecodeStatus DecodeInverseMoveMask(MCInst &Inst, uint64_t Imm,
+                                          uint64_t Address,
+                                          const void *Decoder) {
+  assert(isUInt<16>(Imm));
+  Inst.addOperand(MCOperand::createImm(reverseBits<uint16_t>(Imm)));
+  return DecodeStatus::Success;
+}
+
 static DecodeStatus DecodeScale(MCInst &Inst, uint64_t Imm, uint64_t Address,
                                 const void *Decoder) {
   assert(isUInt<2>(Imm));

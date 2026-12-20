@@ -1,0 +1,17 @@
+# RUN: llvm-mc -disassemble -triple m68k %s | FileCheck %s
+
+# The mask of movem to -(An) is reversed: bit 15 is %d0, bit 0 is %a7.
+# CHECK: movem.l %d0-%d3/%a0-%a2, -(%sp)
+0x48 0xe7 0xf0 0xe0
+# CHECK: movem.l %d0, -(%sp)
+0x48 0xe7 0x80 0x00
+# CHECK: movem.l %sp, -(%sp)
+0x48 0xe7 0x00 0x01
+# CHECK: movem.w %d0/%a6, -(%sp)
+0x48 0xa7 0x80 0x02
+
+# The other modes use the usual order: bit 0 is %d0.
+# CHECK: movem.l (%sp)+, %d0-%d3/%a0-%a2
+0x4c 0xdf 0x07 0x0f
+# CHECK: movem.l %d0-%d3/%a6, (%a0)
+0x48 0xd0 0x40 0x0f

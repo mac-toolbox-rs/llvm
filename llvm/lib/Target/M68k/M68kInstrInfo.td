@@ -510,6 +510,7 @@ def MxMoveMask : MxMoveMaskOp;
 // mode of 'e', that is, pre-decrement.
 def MxInverseMoveMask : MxMoveMaskOp {
   let EncoderMethod = "encodeInverseMoveMask";
+  let DecoderMethod = "DecodeInverseMoveMask";
 }
 
 //===----------------------------------------------------------------------===//
