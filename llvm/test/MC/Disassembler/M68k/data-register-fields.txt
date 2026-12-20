@@ -43,3 +43,20 @@
 0x08 0x01 0x00 0x03
 # ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
 0x08 0x09 0x00 0x03
+# AND and OR take a data register as the source of a register form; mode
+# 001 (An) is an illegal opcode for them.
+# CHECK-NEXT: and.l %d0, %d1
+0xc2 0x80
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0xce 0x88
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0xc6 0x49
+# CHECK-NEXT: or.w %d2, %d5
+0x8a 0x42
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x80 0x88
+# ERR: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x84 0x48
+# add.l %a0, %d0 is valid.
+# CHECK-NEXT: add.l %a0, %d0
+0xd0 0x88

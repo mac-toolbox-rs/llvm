@@ -192,8 +192,10 @@ class MxBiArOp_MI<string MN, MxType TYPE,
 } // mayLoad, mayStore
 } // Defs = [CCR]
 
+// AND and OR take a data register only as the source of a register form:
+// mode 001 (An) is an illegal opcode for them, unlike ADD and SUB.
 multiclass MxBiArOp_DF<string MN, SDNode NODE, bit isComm,
-                       bits<4> CMD, bits<4> CMDI> {
+                       bits<4> CMD, bits<4> CMDI, bit AddrRegSrc = 1> {
 
   foreach SZ = [8, 16, 32] in {
     // op $mem, $reg
@@ -268,7 +270,7 @@ multiclass MxBiArOp_DF<string MN, SDNode NODE, bit isComm,
                                          CMD>;
   } // foreach SZ
 
-  foreach SZ = [16, 32] in
+  foreach SZ = !if(AddrRegSrc, [16, 32], []<int>) in
   def NAME#SZ#"dr" : MxBiArOp_R_RR_xEA<MN, NODE,
                                        !cast<MxType>("MxType"#SZ#"d"),
                                        !cast<MxType>("MxType"#SZ#"r"),
@@ -371,8 +373,8 @@ defm SUBX : MxBiArOp_RFF<"subx", MxSubX, 0, 0x9>;
 // And/Xor/Or
 //===----------------------------------------------------------------------===//
 
-defm AND : MxBiArOp_DF<"and", MxAnd, 1, 0xC, 0x2>;
-defm OR  : MxBiArOp_DF<"or",  MxOr,  1, 0x8, 0x0>;
+defm AND : MxBiArOp_DF<"and", MxAnd, 1, 0xC, 0x2, /*AddrRegSrc=*/0>;
+defm OR  : MxBiArOp_DF<"or",  MxOr,  1, 0x8, 0x0, /*AddrRegSrc=*/0>;
 
 multiclass MxBiArOp_DF_EAd<string MN, SDNode NODE, bits<4> CMD, bits<4> CMDI> {
   foreach SZ = [8, 16, 32] in {
