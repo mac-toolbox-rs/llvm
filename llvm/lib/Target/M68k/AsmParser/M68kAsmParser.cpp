@@ -473,7 +473,7 @@ static bool isBriefIndexRegister(MCRegister Reg) {
 bool M68kOperand::isARII() const {
   return isMemOp() &&
          MemOp.Op == M68kMemOp::Kind::RegIndirectDisplacementIndex &&
-         M68k::AR32RegClass.contains(MemOp.OuterReg) &&
+         M68k::AR32RegClass.contains(MemOp.OuterReg) && MemOp.Scale == 1 &&
          isBriefIndexRegister(MemOp.InnerReg);
 }
 void M68kOperand::addARIIOperands(MCInst &Inst, unsigned N) const {
@@ -937,6 +937,15 @@ ParseStatus M68kAsmParser::parseMemOp(OperandVector &Operands) {
       int64_t ScaleVal = ScaleTok.getIntVal();
       if (ScaleVal < 1 || ScaleVal > 8 || !isPowerOf2_32(ScaleVal))
         return Error(ScaleTok.getLoc(), "expected scale to be 1, 2, 4, or 8");
+      // The 68000 and 68010 have no scale field. The 68020 has one in both
+      // formats of the extension word, but only the program counter modes
+      // here can hold it; an (d8,An,Xn) operand has no scale.
+      if (ScaleVal != 1 && !MemOp.AtLeast68020)
+        return Error(ScaleTok.getLoc(),
+                     "scale factor requires the 68020 or later");
+      if (ScaleVal != 1 && MemOp.OuterReg != M68k::PC)
+        return Error(ScaleTok.getLoc(), "scale factor is only supported with "
+                                        "the program counter as the base");
       MemOp.Scale = static_cast<uint8_t>(ScaleVal);
       Parser.Lex();
     }
@@ -1072,6 +1081,12 @@ bool M68kAsmParser::parseInstruction(ParseInstructionInfo &Info, StringRef Name,
     ParseStatus MatchResult = MatchOperandParserImpl(Operands, Name);
     if (MatchResult.isSuccess())
       continue;
+
+    // The operand parser has reported the error.
+    if (MatchResult.isFailure()) {
+      Parser.eatToEndOfStatement();
+      return true;
+    }
 
     // Add custom operand formats here...
     SMLoc Loc = getLexer().getLoc();
