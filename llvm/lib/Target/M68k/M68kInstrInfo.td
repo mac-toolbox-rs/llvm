@@ -468,6 +468,21 @@ class MxOp<ValueType vt, MxSize size, string letter>
   let ParserMatchClass = MxImm;
 }
 
+// An immediate of a size: a constant must fit it, signed or not (#255 and #-1
+// for a byte), rather than be silently cut to its low bits. The data of moveq
+// is sign-extended, so it must fit as a signed byte.
+class MxImmClass<string name> : AsmOperandClass {
+  let Name = name;
+  let PredicateMethod = "is"#name;
+  let RenderMethod = "addImmOperands";
+  let ParserMethod = "parseImm";
+  let SuperClasses = [MxImm];
+}
+def MxImm8  : MxImmClass<"Imm8">;
+def MxImm16 : MxImmClass<"Imm16">;
+def MxImm32 : MxImmClass<"Imm32">;
+def MxSImm8 : MxImmClass<"SImm8">;
+
 let OperandType = "OPERAND_IMMEDIATE",
     PrintMethod = "printImmediate" in {
 // IMMEDIATE DATA. This addressing mode requires either one or two words of
@@ -478,15 +493,15 @@ let OperandType = "OPERAND_IMMEDIATE",
 //                           high order 16 bits are in the first
 //                           extension word, low order 16 bits are
 //                           in the second extension word.
-def Mxi8imm  : MxOp<i8,  MxSize8,  "i">;
-def Mxi16imm : MxOp<i16, MxSize16, "i">;
-def Mxi32imm : MxOp<i32, MxSize32, "i">;
+def Mxi8imm  : MxOp<i8,  MxSize8,  "i"> { let ParserMatchClass = MxImm8; }
+def Mxi16imm : MxOp<i16, MxSize16, "i"> { let ParserMatchClass = MxImm16; }
+def Mxi32imm : MxOp<i32, MxSize32, "i"> { let ParserMatchClass = MxImm32; }
 } // OPERAND_IMMEDIATE
 
 // The data of moveq: a byte that the CPU sign-extends to a long word.
 let OperandType = "OPERAND_IMMEDIATE", PrintMethod = "printImmediate",
     DecoderMethod = "DecodeSImm<8>" in
-def Mxi8simm : MxOp<i8, MxSize8, "i">;
+def Mxi8simm : MxOp<i8, MxSize8, "i"> { let ParserMatchClass = MxSImm8; }
 
 // The count of a shift or rotate by an immediate, 1 to 8. Its 3-bit field
 // holds 8 as 0.

@@ -185,6 +185,12 @@ public:
   bool isBkptImm() const;
   // Imm for the count of a shift or rotate
   bool isShiftImm() const;
+  // Imm of a size, which a constant must fit
+  template <unsigned N> bool isImmN() const;
+  bool isImm8() const { return isImmN<8>(); }
+  bool isImm16() const { return isImmN<16>(); }
+  bool isImm32() const { return isImmN<32>(); }
+  bool isSImm8() const;
 
   // MoveMask
   bool isMoveMask() const;
@@ -396,6 +402,26 @@ bool M68kOperand::isShiftImm() const {
     return false;
 
   return Value >= 1 && Value <= 8;
+}
+
+// A constant fits an immediate of N bits if it fits signed or unsigned. A
+// value that is not known yet is checked when its fixup is applied.
+template <unsigned N> bool M68kOperand::isImmN() const {
+  if (!isImm())
+    return false;
+  int64_t Value;
+  if (!Expr->evaluateAsAbsolute(Value))
+    return true;
+  return isIntN(N, Value) || isUIntN(N, Value);
+}
+
+bool M68kOperand::isSImm8() const {
+  if (!isImm())
+    return false;
+  int64_t Value;
+  if (!Expr->evaluateAsAbsolute(Value))
+    return true;
+  return isInt<8>(Value);
 }
 
 // MoveMask
