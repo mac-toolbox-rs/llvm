@@ -266,6 +266,18 @@ DecodeStatus M68kDisassembler::getInstruction(MCInst &Instr, uint64_t &Size,
     Instr.clear();
     return DecodeStatus::Fail;
   }
+  // DIVS.L and DIVU.L name their register twice in the extension word, as
+  // the quotient (Dq) and the remainder (Dr). The decoder reads one of the
+  // two; when they differ, the instruction is DIVSL.L or DIVUL.L, which this
+  // backend does not have.
+  unsigned Opc = Instr.getOpcode();
+  if (Opc == M68k::SDIVd32d32 || Opc == M68k::UDIVd32d32) {
+    uint16_t Ext = support::endian::read16be(&Bytes[2]);
+    if (((Ext >> 12) & 7) != (Ext & 7)) {
+      Instr.clear();
+      return DecodeStatus::Fail;
+    }
+  }
   Size = Length;
   return Result;
 }
