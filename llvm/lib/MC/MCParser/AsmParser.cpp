@@ -1230,6 +1230,9 @@ bool AsmParser::parsePrimaryExpr(const MCExpr *&Res, SMLoc &EndLoc,
                      "invalid variant '" + Split.second + "'");
       }
     }
+    // A specifier with no symbol before it, as in `.long @plt`.
+    if (SymbolName.empty())
+      return Error(FirstTokenLoc, "expected a symbol reference");
 
     MCSymbol *Sym = getContext().getInlineAsmLabel(SymbolName);
     if (!Sym)
