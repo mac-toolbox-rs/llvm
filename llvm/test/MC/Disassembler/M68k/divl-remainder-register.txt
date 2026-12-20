@@ -1,0 +1,20 @@
+# RUN: llvm-mc -disassemble -triple m68k -mcpu=M68020 %s 2>&1 | FileCheck %s
+
+# DIVS.L and DIVU.L name their register twice in the extension word, as the
+# quotient and as the remainder. When the two differ, the instruction is
+# DIVSL.L or DIVUL.L (`divul.l %d0,%d2:%d0` writes the remainder to %d2 and
+# the quotient to %d0), which this backend does not have. They were decoded
+# as `divu.l %d0, %d2`, which divides into %d2 instead.
+
+# CHECK: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x4c 0x40 0x00 0x02
+# CHECK: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x4c 0x40 0x08 0x02
+# CHECK: [[#@LINE+1]]:1: warning: invalid instruction encoding
+0x4c 0x41 0x70 0x00
+
+# The register given twice is a divide.
+# CHECK: divu.l %d0, %d2
+0x4c 0x40 0x20 0x02
+# CHECK: divs.l %d1, %d7
+0x4c 0x41 0x78 0x07
