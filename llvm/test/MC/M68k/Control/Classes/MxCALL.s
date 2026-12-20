@@ -20,7 +20,7 @@ jsr	(32767,%pc)
 ; CHECK:      jsr  $2a
 ; CHECK-SAME: encoding: [0x4e,0xb9,0x00,0x00,0x00,0x2a]
 jsr	$2a
-; CHECK:      jsr  $ffffffff
+; CHECK:      jsr  $ffffffff{{ }}
 ; CHECK-SAME: encoding: [0x4e,0xb9,0xff,0xff,0xff,0xff]
 jsr	$ffffffffffffffff
 
