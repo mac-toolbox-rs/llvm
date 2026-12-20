@@ -51,6 +51,7 @@ static M68kRelType getType(unsigned Kind, M68k::Specifier &Modifier,
   case FK_Data_4:
     return RT_32;
   case FK_Data_2:
+  case M68k::fixup_M68k_SData16:
     return RT_16;
   case FK_Data_1:
   case M68k::fixup_M68k_SData8:

@@ -54,9 +54,10 @@ class M68kMCCodeEmitter : public MCCodeEmitter {
                       APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
                       const MCSubtargetInfo &STI) const;
 
-  void encodeRelocSImm8(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
-                        APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
-                        const MCSubtargetInfo &STI) const;
+  template <unsigned Size>
+  void encodeRelocSImm(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
+                       APInt &Value, SmallVectorImpl<MCFixup> &Fixups,
+                       const MCSubtargetInfo &STI) const;
 
   template <unsigned Size>
   void encodePCRelImm(const MCInst &MI, unsigned OpIdx, unsigned InsertPos,
@@ -173,22 +174,25 @@ void M68kMCCodeEmitter::encodeRelocImm(const MCInst &MI, unsigned OpIdx,
   }
 }
 
-// A byte that the CPU sign-extends: the data of moveq, or the displacement of
-// a brief extension word. A value resolved later must fit as a signed byte.
-void M68kMCCodeEmitter::encodeRelocSImm8(const MCInst &MI, unsigned OpIdx,
-                                         unsigned InsertPos, APInt &Value,
-                                         SmallVectorImpl<MCFixup> &Fixups,
-                                         const MCSubtargetInfo &STI) const {
+// A byte or a word that the CPU sign-extends: the data of moveq, the
+// displacement of a brief extension word, or that of (d16,An). A value
+// resolved later must fit as a signed byte or word.
+template <unsigned Size>
+void M68kMCCodeEmitter::encodeRelocSImm(const MCInst &MI, unsigned OpIdx,
+                                        unsigned InsertPos, APInt &Value,
+                                        SmallVectorImpl<MCFixup> &Fixups,
+                                        const MCSubtargetInfo &STI) const {
+  static_assert(Size == 8 || Size == 16, "a signed byte or word");
   const MCOperand &MCO = MI.getOperand(OpIdx);
   int64_t Imm;
   if (MCO.isImm() ||
       (MCO.isExpr() && MCO.getExpr()->evaluateAsAbsolute(Imm))) {
-    encodeRelocImm<8>(MI, OpIdx, InsertPos, Value, Fixups, STI);
+    encodeRelocImm<Size>(MI, OpIdx, InsertPos, Value, Fixups, STI);
     return;
   }
-  assert(MCO.isExpr() && "unexpected operand of a signed byte");
-  addFixup(Fixups, getBytePosition<8>(InsertPos), MCO.getExpr(),
-           M68k::fixup_M68k_SData8);
+  assert(MCO.isExpr() && "unexpected operand of a signed byte or word");
+  addFixup(Fixups, getBytePosition<Size>(InsertPos), MCO.getExpr(),
+           Size == 8 ? M68k::fixup_M68k_SData8 : M68k::fixup_M68k_SData16);
 }
 
 template <unsigned Size>

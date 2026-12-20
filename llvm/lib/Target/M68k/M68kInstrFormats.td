@@ -161,9 +161,9 @@ class MxEncAddrMode_p<string opnd_name> : MxEncMemOp {
   let EA = (descend /*MODE*/0b101,
                      /*REGISTER*/(operand "$"#opnd_name#".reg", 3));
 
-  // 16-bit Displacement
+  // 16-bit Displacement, which the CPU sign-extends
   let Supplement = (operand "$"#opnd_name#".disp", 16,
-                            (encoder "encodeRelocImm<16>"));
+                            (encoder "encodeRelocSImm<16>"));
 }
 
 class MxEncAddrMode_f<string opnd_name> : MxEncMemOp {
@@ -172,7 +172,7 @@ class MxEncAddrMode_f<string opnd_name> : MxEncMemOp {
 
   let Supplement = MxEncBriefExt<opnd_name#".index", opnd_name#".disp",
                                  /*SCALE*/1,
-                                 "encodeRelocSImm8">.Value;
+                                 "encodeRelocSImm<8>">.Value;
 }
 
 class MxEncAddrMode_j<string reg_opnd> : MxEncMemOp {
