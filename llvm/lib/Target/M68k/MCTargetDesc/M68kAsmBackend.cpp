@@ -229,7 +229,12 @@ bool M68kAsmBackend::fixupNeedsRelaxationAdvanced(const MCFragment &,
   // displacement field contains $00 (zero offset).
   bool ZeroDisplacementNeedsFixup = Value == 0 && KindLog2Size == 0;
 
-  return ZeroDisplacementNeedsFixup || FixupFieldTooSmall;
+  // Likewise an 8-bit displacement of $FF means a 32-bit displacement follows
+  // on the 68020 and later; GNU as uses the 16-bit format on every CPU.
+  bool LongMarkerNeedsFixup = Value == -1 && KindLog2Size == 0;
+
+  return ZeroDisplacementNeedsFixup || LongMarkerNeedsFixup ||
+         FixupFieldTooSmall;
 }
 
 // NOTE Can tblgen help at all here to verify there aren't other instructions
