@@ -161,6 +161,25 @@ void M68kInstPrinter::printScale(const MCInst *MI, unsigned opNum,
 }
 
 // NOTE forcing (W,L) size available since M68020 only
+// A branch displacement is signed, and printed as the assembler reads it
+// back: -2 is -$2. Printed as a 32-bit address, $fffffffe, it was read back
+// as a displacement that fits no branch.
+void M68kInstPrinter::printPCRelImm(const MCInst *MI, uint64_t Address,
+                                    unsigned opNum, raw_ostream &O) {
+  const MCOperand &MO = MI->getOperand(opNum);
+  if (MO.isExpr()) {
+    MAI.printExpr(O, *MO.getExpr());
+    return;
+  }
+  assert(MO.isImm() && "a branch target needs an immediate");
+  // The 32-bit displacement is decoded unsigned.
+  int64_t Disp = static_cast<int32_t>(MO.getImm());
+  if (Disp < 0)
+    O << format("-$%" PRIx64, -Disp);
+  else
+    O << format("$%" PRIx64, Disp);
+}
+
 void M68kInstPrinter::printAbsMem(const MCInst *MI, unsigned opNum,
                                   raw_ostream &O) {
   const MCOperand &MO = MI->getOperand(opNum);

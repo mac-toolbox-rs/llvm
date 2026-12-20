@@ -1,5 +1,5 @@
 ; RUN: llvm-mc -triple=m68k --mcpu=M68020 -motorola-integers -filetype=obj < %s \
-; RUN:     | llvm-objdump -d - | FileCheck %s
+; RUN:     | llvm-objdump -d --mcpu=M68020 - | FileCheck %s
 ; RUN: llvm-mc -triple m68k --mcpu=M68020 -show-encoding --position-independent %s -o - \
 ; RUN:   | FileCheck -check-prefix=INSTR %s
 
@@ -25,9 +25,7 @@ RELAXED:
 
 ; CHECK-LABEL: <RELAXED_32>:
 RELAXED_32:
-	; CHECK: bra  $ff
-	; CHECK-NEXT: 00 00
-	; CHECK-NEXT: 80 04
+	; CHECK: 60 ff 00 00 80 04 bra $8004
 	; INSTR: bra .LBB2_1 ; encoding: [0x60,A]
 	bra	.LBB2_1
 	.space 0x8000  ; Greater than i16::MAX.
