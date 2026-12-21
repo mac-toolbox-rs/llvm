@@ -2896,6 +2896,18 @@ int UnwindCursor<A, R>::stepWithTBTable(pint_t pc, tbtable *TBTable,
           *(reinterpret_cast<uint32_t *>(lastStack + sizeof(uintptr_t))));
     }
 
+#if !defined(_AIX)
+    // Classic Mac OS: the program's outermost frame (the C library's
+    // __crt_main) is called by system code whose traceback table may say
+    // that it stores no back chain. Stepping such a frame gives the same
+    // stack pointer and return address again, for ever, and
+    // _Unwind_RaiseException would never return _URC_END_OF_STACK. A step
+    // that does not move is the end of the stack. A return address of 0
+    // is the end too.
+    if (returnAddress == 0 || (lastStack == curStack && returnAddress == pc))
+      return UNW_STEP_END;
+#endif
+
     // Restore the SP.
     newRegisters.setSP(lastStack);
 
