@@ -69,6 +69,12 @@ bool M68kFrameLowering::needsFrameIndexResolution(
          MF.getInfo<M68kMachineFunctionInfo>()->getHasPushSequences();
 }
 
+bool M68kFrameLowering::isRealignedCalleeSavedSlot(const MachineFunction &MF,
+                                                   int FI) const {
+  return TRI->hasStackRealignment(MF) &&
+         MF.getFrameInfo().isCalleeSavedObjectIndex(FI);
+}
+
 // NOTE: this only has a subset of the full frame index logic. In
 // particular, the FI < 0 and AfterFPPop logic is handled in
 // M68kRegisterInfo::eliminateFrameIndex, but not here. Possibly
@@ -98,7 +104,9 @@ M68kFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
   bool HasFP = hasFP(MF);
 
   // TODO: Support tail calls
-  if (TRI->hasBasePointer(MF)) {
+  if (isRealignedCalleeSavedSlot(MF, FI)) {
+    FrameReg = TRI->getFrameRegister(MF);
+  } else if (TRI->hasBasePointer(MF)) {
     assert(HasFP && "VLAs and dynamic stack realign, but no FP?!");
     if (FI < 0) {
       // Skip the saved FP.
@@ -107,8 +115,7 @@ M68kFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
 
     assert((-(Offset + StackSize)) % MFI.getObjectAlign(FI).value() == 0);
     return StackOffset::getFixed(Offset + StackSize);
-  }
-  if (TRI->hasStackRealignment(MF)) {
+  } else if (TRI->hasStackRealignment(MF)) {
     if (FI < 0) {
       // Skip the saved FP.
       return StackOffset::getFixed(Offset + SlotSize);
@@ -682,29 +689,6 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
   if (!HasFP)
     emitSPUpdate(MBB, MBBI, -(int64_t)NumBytes, /*InEpilogue=*/false);
 
-  unsigned SPOrEstablisher = StackPtr;
-
-  // If we need a base pointer, set it up here. It's whatever the value
-  // of the stack pointer is at this point. Any variable size objects
-  // will be allocated after this, so we can still use the base pointer
-  // to reference locals.
-  if (TRI->hasBasePointer(MF)) {
-    // Update the base pointer with the current stack pointer.
-    BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32aa), BasePtr)
-        .addReg(SPOrEstablisher)
-        .setMIFlag(MachineInstr::FrameSetup);
-    if (MMFI->getRestoreBasePointer()) {
-      // Stash value of base pointer.  Saving SP instead of FP shortens
-      // dependence chain. Used by SjLj EH.
-      unsigned Opm = M68k::MOV32ja;
-      M68k::addRegIndirectWithDisp(BuildMI(MBB, MBBI, DL, TII.get(Opm)),
-                                   FramePtr, true,
-                                   MMFI->getRestoreBasePointerOffset())
-          .addReg(SPOrEstablisher)
-          .setMIFlag(MachineInstr::FrameSetup);
-    }
-  }
-
   if (((!HasFP && NumBytes) || PushedRegs) && NeedsDwarfCFI) {
     // Mark end of stack pointer adjustment.
     if (!HasFP && NumBytes) {
@@ -725,6 +709,31 @@ void M68kFrameLowering::emitPrologue(MachineFunction &MF,
             MBBI->getOpcode() == M68k::PUSH32r))
       ++MBBI;
     emitPrologueCalleeSavedFrameMoves(MBB, MBBI, DL);
+  }
+
+  // If we need a base pointer, set it up here. It's whatever the value
+  // of the stack pointer is at this point. Any variable size objects
+  // will be allocated after this, so we can still use the base pointer
+  // to reference locals. The base register is callee-saved, so this comes
+  // after the MOVEM that saves the caller's value of it.
+  if (TRI->hasBasePointer(MF)) {
+    while (MBBI != MBB.end() && MBBI->getFlag(MachineInstr::FrameSetup) &&
+           MBBI->getOpcode() == M68k::MOVM32pm)
+      ++MBBI;
+    // Update the base pointer with the current stack pointer.
+    BuildMI(MBB, MBBI, DL, TII.get(M68k::MOV32aa), BasePtr)
+        .addReg(StackPtr)
+        .setMIFlag(MachineInstr::FrameSetup);
+    if (MMFI->getRestoreBasePointer()) {
+      // Stash value of base pointer.  Saving SP instead of FP shortens
+      // dependence chain. Used by SjLj EH.
+      unsigned Opm = M68k::MOV32ja;
+      M68k::addRegIndirectWithDisp(BuildMI(MBB, MBBI, DL, TII.get(Opm)),
+                                   FramePtr, true,
+                                   MMFI->getRestoreBasePointerOffset())
+          .addReg(StackPtr)
+          .setMIFlag(MachineInstr::FrameSetup);
+    }
   }
 
   // TODO Interrupt handlers

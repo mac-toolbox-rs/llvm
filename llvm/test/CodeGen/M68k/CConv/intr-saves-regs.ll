@@ -66,13 +66,13 @@ define cc101 void @isr_realign() nounwind {
 ; CHECK-NEXT:    move.l %sp, -(%sp)
 ; CHECK-NEXT:    and.l #-16, (%sp)
 ; CHECK-NEXT:    move.l (%sp), %sp
-; CHECK-NEXT:    movem.l %d0/%a0, (16,%sp) ; 12-byte Folded Spill
+; CHECK-NEXT:    movem.l %d0/%a0, (-8,%a6) ; 12-byte Folded Spill
 ; CHECK-NEXT:    move.l (ticks,%pc), (0,%sp)
 ; CHECK-NEXT:    move.l (0,%sp), %d0
 ; CHECK-NEXT:    add.l #1, %d0
 ; CHECK-NEXT:    lea (ticks,%pc), %a0
 ; CHECK-NEXT:    move.l %d0, (%a0)
-; CHECK-NEXT:    movem.l (16,%sp), %d0/%a0 ; 12-byte Folded Reload
+; CHECK-NEXT:    movem.l (-8,%a6), %d0/%a0 ; 12-byte Folded Reload
 ; CHECK-NEXT:    unlk %a6
 ; CHECK-NEXT:    rte
   %b = alloca [4 x i32], align 16

@@ -242,7 +242,9 @@ bool M68kRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   bool AfterFPPop = false;
 
   unsigned BasePtr;
-  if (hasBasePointer(MF))
+  if (TFI->isRealignedCalleeSavedSlot(MF, FIndex))
+    BasePtr = FramePtr;
+  else if (hasBasePointer(MF))
     BasePtr = (FIndex < 0 ? FramePtr : getBaseRegister());
   else if (hasStackRealignment(MF))
     BasePtr = (FIndex < 0 ? FramePtr : StackPtr);

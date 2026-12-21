@@ -148,6 +148,14 @@ public:
   // when there are no stack objects.
   bool needsFrameIndexResolution(const MachineFunction &MF) const override;
 
+  /// Whether FI is the slot of a callee-saved register in a function that
+  /// realigns its stack. Such a slot is reached from the frame pointer, where
+  /// it is at a fixed distance from the CFA, as the unwind information says;
+  /// the distance from the realigned stack pointer varies. The other objects
+  /// are never above their place relative to the frame pointer, so they do not
+  /// overlap it. And the base register can be saved before it is set up.
+  bool isRealignedCalleeSavedSlot(const MachineFunction &MF, int FI) const;
+
   /// This method should return the base register and offset used to reference
   /// a frame index location. The offset is returned directly, and the base
   /// register is returned via FrameReg.
