@@ -408,10 +408,13 @@ def RET : MxPseudo<(outs), (ins i32imm:$adj, variable_ops),
 // callee left on the stack into D0. A byte result is the high byte of a word.
 // These count as part of the call (isCall), so that the stack adjustment
 // for a callee-popped call frame goes after them.
-let isCodeGenOnly = 1, hasSideEffects = 1, isCall = 1,
-    Defs = [SP, D0], Uses = [SP] in {
+// A byte or word result leaves the rest of D0 as it was.
+let isCodeGenOnly = 1, hasSideEffects = 1, isCall = 1, Uses = [SP] in {
+let Defs = [SP, BD0, CCR] in
 def PASCAL_POP8  : MxPseudo<(outs), (ins)>;
+let Defs = [SP, WD0, CCR] in
 def PASCAL_POP16 : MxPseudo<(outs), (ins)>;
+let Defs = [SP, D0, CCR] in
 def PASCAL_POP32 : MxPseudo<(outs), (ins)>;
 }
 
