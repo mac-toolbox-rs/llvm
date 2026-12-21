@@ -177,8 +177,8 @@ M68kTargetLowering::M68kTargetLowering(const M68kTargetMachine &TM,
   setOperationAction(ISD::VAARG, MVT::Other, Expand);
   setOperationAction(ISD::VACOPY, MVT::Other, Expand);
 
-  setOperationAction(ISD::STACKSAVE, MVT::Other, Expand);
-  setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
+  setOperationAction(ISD::STACKSAVE, MVT::Other, Custom);
+  setOperationAction(ISD::STACKRESTORE, MVT::Other, Custom);
 
   setOperationAction(ISD::DYNAMIC_STACKALLOC, PtrVT, Custom);
 
@@ -1665,6 +1665,10 @@ SDValue M68kTargetLowering::LowerOperation(SDValue Op,
     return LowerVASTART(Op, DAG);
   case ISD::DYNAMIC_STACKALLOC:
     return LowerDYNAMIC_STACKALLOC(Op, DAG);
+  case ISD::STACKSAVE:
+    return LowerSTACKSAVE(Op, DAG);
+  case ISD::STACKRESTORE:
+    return LowerSTACKRESTORE(Op, DAG);
   case ISD::SHL_PARTS:
     return LowerShiftLeftParts(Op, DAG);
   case ISD::SRA_PARTS:
@@ -3590,6 +3594,33 @@ SDValue M68kTargetLowering::LowerDYNAMIC_STACKALLOC(SDValue Op,
 
   SDValue Ops[2] = {Result, Chain};
   return DAG.getMergeValues(Ops, DL);
+}
+
+// A function that saves or restores the stack pointer usually has objects of
+// variable size, so the outgoing arguments of each of its calls are allocated
+// just before the call, from CALLSEQ_START to CALLSEQ_END. The stack pointer
+// must be neither read nor written in between. The chain does not see to that:
+// the call to a runtime library function that an operation such as a division
+// becomes is not chained to the instructions around it. The scheduler does not
+// interleave call sequences, so make these copies a call sequence of their own,
+// as LowerDYNAMIC_STACKALLOC does.
+SDValue M68kTargetLowering::LowerSTACKSAVE(SDValue Op,
+                                           SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  SDValue Chain = DAG.getCALLSEQ_START(Op.getOperand(0), 0, 0, DL);
+  SDValue SP = DAG.getCopyFromReg(
+      Chain, DL, getStackPointerRegisterToSaveRestore(), Op.getValueType());
+  Chain = DAG.getCALLSEQ_END(SP.getValue(1), 0, 0, SDValue(), DL);
+  return DAG.getMergeValues({SP, Chain}, DL);
+}
+
+SDValue M68kTargetLowering::LowerSTACKRESTORE(SDValue Op,
+                                              SelectionDAG &DAG) const {
+  SDLoc DL(Op);
+  SDValue Chain = DAG.getCALLSEQ_START(Op.getOperand(0), 0, 0, DL);
+  Chain = DAG.getCopyToReg(Chain, DL, getStackPointerRegisterToSaveRestore(),
+                           Op.getOperand(1));
+  return DAG.getCALLSEQ_END(Chain, 0, 0, SDValue(), DL);
 }
 
 SDValue M68kTargetLowering::LowerShiftLeftParts(SDValue Op,
