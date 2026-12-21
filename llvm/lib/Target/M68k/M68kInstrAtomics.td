@@ -37,6 +37,8 @@ foreach size = [8, 16, 32] in {
 }
 
 let Predicates = [AtLeastM68020] in {
+// CAS compares $dc with the operand and sets the condition codes from that.
+let Defs = [CCR] in {
 class MxCASARIOp<bits<2> size_encoding, MxType type>
     : MxInst<(outs type.ROp:$out),
              (ins type.ROp:$dc, type.ROp:$du, !cast<MxMemOp>("MxARI"#type.Size):$mem),
@@ -107,6 +109,7 @@ class MxCASALOp<bits<2> size_encoding, MxType type>
 def CASAL8  : MxCASALOp<0x1, MxType8d>;
 def CASAL16 : MxCASALOp<0x2, MxType16d>;
 def CASAL32 : MxCASALOp<0x3, MxType32d>;
+} // let Defs = [CCR]
 
 foreach mode = ["ARI", "ARII", "ARID", "AL"] in {
 foreach size = [8, 16, 32] in {
