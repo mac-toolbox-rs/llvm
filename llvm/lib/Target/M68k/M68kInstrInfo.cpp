@@ -565,6 +565,9 @@ bool M68kInstrInfo::ExpandMOVSZX_RM(MachineInstrBuilder &MIB, bool IsSigned,
 
     // Extend after load
   } else {
+    // The extension reads the loaded value, also when nothing uses the result.
+    bool IsDead = MIB->getOperand(0).isDead();
+    MIB->getOperand(0).setIsDead(false);
     I++;
     if (IsSigned) {
       LLVM_DEBUG(dbgs() << "LOAD and Sign Extend" << '\n');
@@ -573,6 +576,7 @@ bool M68kInstrInfo::ExpandMOVSZX_RM(MachineInstrBuilder &MIB, bool IsSigned,
       LLVM_DEBUG(dbgs() << "Zero Extend" << '\n');
       AddZExt(MBB, I, DL, Dst, MVTSrc, MVTDst);
     }
+    std::prev(I)->getOperand(0).setIsDead(IsDead);
   }
 
   return true;
