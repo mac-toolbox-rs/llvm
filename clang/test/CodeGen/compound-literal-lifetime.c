@@ -158,3 +158,43 @@ void GH237441_nested(void) {
 // CHECK-NOT: llvm.lifetime
 // CHECK: ret void
 void GH237441_control(int n, char *c[size(&n)]) {}
+
+int get(struct foo *);
+
+// The lifetime ends with the enclosing block, which a case label or a goto may
+// enter after the conditional. The flag that says whether the literal's
+// lifetime started must be false then, not undefined.
+// CHECK-LABEL: define dso_local {{.*}}i32 @test_case_after_conditional(
+// CHECK: sw.bb1:
+// CHECK: %[[STARTED:.*]] = phi i1 [ false, %entry ], [ false, %sw.bb ], [ true, %cond.false ]
+// CHECK: br i1 %[[STARTED]], label %cleanup.action, label
+// CHECK: cleanup.action:
+// CHECK-NEXT: call void @llvm.lifetime.end.p0(
+int test_case_after_conditional(int k, int c) {
+  int r = 0;
+  switch (k) {
+  case 2:
+    r = c ? 1 : get(&(struct foo){.x = c});
+  case 3:
+    r += 7;
+  }
+  return r;
+}
+
+// CHECK-LABEL: define dso_local {{.*}}i32 @test_goto_past_conditional(
+// CHECK: past:
+// CHECK: %[[STARTED:.*]] = phi i1 [ false, %entry ], [ false, %if.end ], [ true, %cond.false ]
+// CHECK: br i1 %[[STARTED]], label %cleanup.action, label
+// CHECK: cleanup.action:
+// CHECK-NEXT: call void @llvm.lifetime.end.p0(
+int test_goto_past_conditional(int k, int c) {
+  int r = 0;
+  if (k)
+    goto past;
+  {
+    r = c ? 1 : get(&(struct foo){.x = c});
+  past:
+    r += 7;
+  }
+  return r;
+}

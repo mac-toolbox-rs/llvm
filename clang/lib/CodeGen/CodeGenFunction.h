@@ -1003,6 +1003,18 @@ public:
     assert(!DominatingValue<Address>::needsSaving(ActiveFlag) &&
            "cleanup active flag should never need saving");
 
+    // In C, this is the end of the lifetime of a compound literal, at the end
+    // of the enclosing block. A goto or a case label may enter that block after
+    // the conditional, and so after the flag is initialized there. Initialize
+    // it in the entry block too. (A jump that finds the flag still set, on a
+    // later iteration of a loop, ends a lifetime that is over already, which
+    // does nothing.)
+    if (!getLangOpts().CPlusPlus)
+      new llvm::StoreInst(Builder.getFalse(), ActiveFlag.getPointer(),
+                          /*isVolatile=*/false,
+                          ActiveFlag.getAlignment().getAsAlign(),
+                          getPostAllocaInsertPoint()->getIterator());
+
     typedef std::tuple<typename DominatingValue<As>::saved_type...> SavedTuple;
     SavedTuple Saved{saveValueInCond(A)...};
 
