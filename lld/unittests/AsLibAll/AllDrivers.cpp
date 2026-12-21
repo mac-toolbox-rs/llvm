@@ -18,6 +18,7 @@ LLD_HAS_DRIVER(elf)
 LLD_HAS_DRIVER(mingw)
 LLD_HAS_DRIVER(macho)
 LLD_HAS_DRIVER(wasm)
+LLD_HAS_DRIVER(xcoff)
 LLD_HAS_DRIVER(pef)
 LLD_HAS_DRIVER(maccode)
 
@@ -34,6 +35,7 @@ TEST(AsLib, AllDrivers) {
   EXPECT_TRUE(lldInvoke({"ld", "-m", "i386pe"})); // MinGW
   EXPECT_TRUE(lldInvoke({"lld-link"}));
   EXPECT_TRUE(lldInvoke({"wasm-ld"}));
+  EXPECT_TRUE(lldInvoke({"xcoff-ld"}));
   EXPECT_TRUE(lldInvoke({"pef-ld"}));
   EXPECT_TRUE(lldInvoke({"code-ld"}));
 }
