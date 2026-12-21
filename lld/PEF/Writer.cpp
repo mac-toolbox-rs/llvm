@@ -14,6 +14,10 @@
 // the TOC, a TOC slot for each glue stub, and then the zeroed data, which
 // takes no room in the file.
 //
+// The word that r2 points to, at the start of the TOC or 32 KiB into it, is
+// not used. An exception table names a type by the offset of its TOC entry
+// from r2, and the offset 0 there means catch (...).
+//
 // The Code Fragment Manager loads each section anywhere, so every word that
 // holds an address needs a loader relocation: such words are only allowed in
 // the data section. Code reaches data through the TOC (r2), and other code
@@ -48,6 +52,9 @@ namespace lld::pef {
 namespace {
 constexpr uint32_t nop = 0x60000000;
 constexpr uint32_t restoreTOC = 0x80410014; // lwz r2, 20(r1)
+
+// How far r2 points into a TOC that is larger than this.
+constexpr uint32_t tocReach = 0x8000;
 
 // Glue for a call to an imported function: load its descriptor from the TOC,
 // save r2, and jump to its code with its TOC in r2.
@@ -233,6 +240,9 @@ void Writer::layout() {
     return a->isTOCAnchor() && !b->isTOCAnchor();
   });
   for (InputCsect *c : toc) {
+    // Leave out the word that r2 points to (see the top of this file).
+    if (!c->isTOCAnchor() && (pos == tocBase || pos == tocBase + tocReach))
+      pos += 4;
     c->outAddr = pos;
     pos += c->size;
   }
@@ -271,7 +281,7 @@ void Writer::layout() {
   uint32_t tocSize = pos - tocBase;
   if (tocSize > 0x10000)
     error("the TOC is larger than 64 KiB (" + Twine(tocSize) + " bytes)");
-  tocBias = tocSize > 0x8000 ? 0x8000 : 0;
+  tocBias = tocSize > tocReach ? tocReach : 0;
   tocBase += tocBias;
 
   dataInit = pos;
