@@ -267,9 +267,12 @@ void M68kAsmBackend::relaxInstruction(MCInst &Inst,
 
 bool M68kAsmBackend::writeNopData(raw_ostream &OS, uint64_t Count,
                                   const MCSubtargetInfo *STI) const {
-  // Cannot emit NOP with size being not multiple of 16 bits.
-  if (Count % 2 != 0)
-    return false;
+  // An odd gap follows data in a code section. Fill its first byte with a
+  // zero, which brings the nops that follow to a word boundary.
+  if (Count % 2 != 0) {
+    OS << '\0';
+    --Count;
+  }
 
   uint64_t NumNops = Count / 2;
   for (uint64_t i = 0; i != NumNops; ++i) {
