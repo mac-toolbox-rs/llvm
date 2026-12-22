@@ -76,7 +76,8 @@ struct SymRef {
   uint32_t value = 0;          // n_value in the input object
   bool absolute = false;       // N_ABS local symbol
   bool valid = false;
-  int dwarf = -1; // for a C_DWARF symbol: its index in debugSections
+  bool weak = false; // a weak reference to an external symbol
+  int dwarf = -1;    // for a C_DWARF symbol: its index in debugSections
 };
 
 class ObjFile {
@@ -90,7 +91,7 @@ public:
   std::string archiveName;
   std::unique_ptr<llvm::object::XCOFFObjectFile> obj;
   std::vector<InputCsect *> csects;
-  std::vector<SymRef> syms; // indexed by raw symbol table index
+  std::vector<SymRef> syms;                // indexed by raw symbol table index
   std::vector<DebugSection> debugSections; // only with Ctx::keepDebug
 };
 
