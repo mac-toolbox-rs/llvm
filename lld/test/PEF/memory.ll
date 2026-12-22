@@ -28,7 +28,7 @@
 
 ; SMALL: error: --stack 100: the stack must be at least 16384 bytes
 ; MIN: error: --min-size 128: the minimum partition must be from 1 to --size (64) KiB
-; FIT: error: a partition of 64 KiB cannot hold the program's data section ({{[0-9]+}} bytes), the stack (65536 bytes) and 32 KiB of heap: give --size (and --min-size) of at least 97 KiB, or a smaller --stack
+; FIT: error: a partition of 64 KiB cannot hold the program's data section ({{[0-9]+}} bytes), the stack (65536 bytes) and 32 KiB of heap: give --size of at least 97 KiB, or a smaller --stack
 ; PAINT: error: --stack-paint needs the C library (its __mac_stack_config)
 
 target datalayout = "E-m:a-p:32:32-Fi32-i64:64-n32-f64:32:64"

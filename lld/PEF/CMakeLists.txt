@@ -1,3 +1,7 @@
+set(LLVM_TARGET_DEFINITIONS Options.td)
+llvm_tablegen(Options.inc -gen-opt-parser-defs)
+add_public_tablegen_target(PEFOptionsTableGen)
+
 add_lld_library(lldPEF
   Driver.cpp
   MacFile.cpp
@@ -14,4 +18,8 @@ add_lld_library(lldPEF
   LINK_LIBS
   lldCommon
   lldXCOFF
+
+  DEPENDS
+  PEFOptionsTableGen
+  intrinsics_gen
   )

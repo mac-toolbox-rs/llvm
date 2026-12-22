@@ -31,6 +31,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Config.h"
+#include "MacFile.h"
 #include "lld/Common/Args.h"
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/ErrorHandler.h"
@@ -41,6 +42,10 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/BinaryFormat/Magic.h"
+#include "llvm/Option/Arg.h"
+#include "llvm/Option/ArgList.h"
+#include "llvm/Option/OptTable.h"
+#include "llvm/Option/Option.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
@@ -50,21 +55,40 @@
 
 using namespace llvm;
 using namespace llvm::object;
-using lld::xcoff::symtabFind;
+using namespace llvm::opt;
 using lld::xcoff::SymRef;
+using lld::xcoff::symtabFind;
 
 namespace lld::pef {
 Ctx ctx;
 
 namespace {
+// The options of Options.td and CommonOptions.td.
+enum {
+  OPT_INVALID = 0,
+#define OPTION(...) LLVM_MAKE_OPT_ID(__VA_ARGS__),
+#include "Options.inc"
+#undef OPTION
+};
+
+#define OPTTABLE_CODE
+#include "Options.inc"
+
+class PEFOptTable : public opt::OptTable {
+public:
+  PEFOptTable() : opt::OptTable(optionTables()) {
+    setDashDashParsing(true); // every argument after "--" is an input
+  }
+};
+
 constexpr StringLiteral importPrefix = "__imp_";
 
 // The bounds of the constructor and destructor tables, which the linker
 // defines when the program does not.
 constexpr StringLiteral tableSymbols[] = {
-    "__preinit_array_start",  "__preinit_array_end", "__init_array_start",
-    "__init_array_end",       "__bothinit_array_start",
-    "__bothinit_array_end",   "__fini_array_start",  "__fini_array_end"};
+    "__preinit_array_start", "__preinit_array_end",    "__init_array_start",
+    "__init_array_end",      "__bothinit_array_start", "__bothinit_array_end",
+    "__fini_array_start",    "__fini_array_end"};
 
 // The global names that an object defines and refers to.
 struct Names {
@@ -77,7 +101,7 @@ struct Member {
   MemoryBufferRef mb;
   bool scanned = false;
   bool linked = false;
-  Names names;
+  Names names{};
 };
 
 class LinkerDriver {
@@ -113,114 +137,92 @@ std::optional<MemoryBufferRef> readFile(StringRef path) {
   return ref;
 }
 
+// Read the command line into ctx.arg. Gives false when there is nothing to
+// link.
 bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
-  BumpPtrAllocator alloc;
-  StringSaver saver(alloc);
-  SmallVector<const char *, 64> args(argsArr.begin() + 1, argsArr.end());
-  cl::ExpansionContext ectx(saver.getAllocator(), cl::TokenizeGNUCommandLine);
-  if (Error e = ectx.expandResponseFiles(args)) {
+  SmallVector<const char *, 64> argv(argsArr.begin() + 1, argsArr.end());
+  cl::ExpansionContext ectx(saver().getAllocator(), cl::TokenizeGNUCommandLine);
+  if (Error e = ectx.expandResponseFiles(argv)) {
     error(toString(std::move(e)));
     return false;
   }
-  std::vector<std::string> owned(args.begin(), args.end());
+  PEFOptTable table;
+  unsigned missingIndex, missingCount;
+  opt::InputArgList args = table.ParseArgs(argv, missingIndex, missingCount);
+  if (missingCount)
+    error("missing argument to " + StringRef(args.getArgString(missingIndex)));
+  // The table skips an empty argument (a variable that is not set), and a link
+  // without that input can seem to work.
+  for (const char *arg : argv)
+    if (!*arg && llvm::none_of(args, [&](const opt::Arg *a) {
+          return llvm::is_contained(a->getValues(), arg);
+        }))
+      error("an argument is empty: an input needs a name");
+  for (const opt::Arg *a : args.filtered(OPT_UNKNOWN)) {
+    std::string s = a->getAsString(args), nearest;
+    if (table.findNearest(s, nearest) > 1)
+      error("unknown argument '" + s + "'");
+    else
+      error("unknown argument '" + s + "', did you mean '" + nearest + "'");
+  }
+  if (args.hasArg(OPT_help)) {
+    table.printHelp(outs(), "pef-ld [options] file...",
+                    "LLD linker for classic Mac OS on PowerPC");
+    return false;
+  }
+  if (args.hasArg(OPT_v, OPT_version)) {
+    message(getLLDVersion() + " (PEF linker)");
+    if (args.hasArg(OPT_version))
+      return false;
+  }
 
   Config &c = ctx.arg;
-  for (size_t i = 0; i < owned.size(); ++i) {
-    StringRef a = owned[i];
-    // Give the value of an option written as "--opt value", "--opt=value"
-    // or, for a single letter, "-oValue".
-    auto value = [&](StringRef opt) -> std::optional<std::string> {
-      if (a == opt) {
-        if (i + 1 >= owned.size()) {
-          error("missing argument to " + opt);
-          return std::string();
-        }
-        return owned[++i];
-      }
-      if (opt.starts_with("--")) {
-        if (a.starts_with(opt) && a[opt.size()] == '=')
-          return a.substr(opt.size() + 1).str();
-        return std::nullopt;
-      }
-      if (a.starts_with(opt))
-        return a.substr(opt.size()).str();
-      return std::nullopt;
-    };
-    // The C library's memory plan: --pool, --threads, ...
-    auto memoryOption = [&] {
-      for (StringRef opt : memoryOptionNames) {
-        if (std::optional<std::string> v = value(opt)) {
-          setMemoryOption(opt, *v, c.memory);
-          return true;
-        }
-      }
-      return false;
-    };
-
-    if (a == "--version" || a == "-v") {
-      message(getLLDVersion() + " (PEF linker)");
-      if (a == "--version")
-        return false;
-      continue;
-    }
-    if (a == "--verbose") {
-      c.verbose = true;
-    } else if (a == "--carbon") {
-      c.carbon = true;
-    } else if (a == "--background-only") {
-      c.backgroundOnly = true;
-    } else if (a == "--gc-sections") {
-      c.gc = true;
-    } else if (a == "--no-gc-sections") {
-      c.gc = false;
-    } else if (auto v = value("--imports")) {
-      c.importFiles.push_back(*v);
-    } else if (auto v = value("--name")) {
-      c.name = *v;
-    } else if (auto v = value("--creator")) {
-      c.creator = *v;
-    } else if (auto v = value("--type")) {
-      c.type = *v;
-    } else if (auto v = value("--pef")) {
-      c.pefFile = *v;
-    } else if (auto v = value("--map")) {
-      c.mapFile = *v;
-    } else if (auto v = value("--debug-file")) {
-      c.debugFile = *v;
-    } else if (a == "--stack-paint") {
-      c.stackPaint = true;
-    } else if (auto v = value("--size")) {
-      if (StringRef(*v).getAsInteger(10, c.sizeKB) || c.sizeKB > 0x3fffff)
-        error("bad memory partition size in " + a);
-      c.sizeGiven = true;
-    } else if (auto v = value("--min-size")) {
-      uint32_t kb;
-      if (StringRef(*v).getAsInteger(10, kb) || kb > 0x3fffff)
-        error("bad memory partition size in " + a);
-      else
-        c.minSizeKB = kb;
-    } else if (auto v = value("--stack")) {
-      if (StringRef(*v).getAsInteger(10, c.stack))
-        error("bad stack size in " + a);
-    } else if (auto v = value("--entry")) {
-      c.entry = *v;
-    } else if (memoryOption()) {
-    } else if (a.starts_with("--")) {
-      warn("ignoring unknown option " + a);
-    } else if (auto v = value("-o")) {
-      c.outputFile = *v;
-    } else if (auto v = value("-e")) {
-      c.entry = *v;
-    } else if (auto v = value("-L")) {
-      c.searchPaths.push_back(*v);
-    } else if (auto v = value("-l")) {
-      inputs.push_back("-l" + *v);
-    } else if (a.starts_with("-")) {
-      warn("ignoring unknown option " + a);
-    } else {
-      inputs.push_back(a.str());
-    }
+  c.verbose = args.hasArg(OPT_verbose);
+  c.backgroundOnly = args.hasArg(OPT_background_only);
+  c.gc = args.hasFlag(OPT_gc_sections, OPT_no_gc_sections, true);
+  c.stackPaint = args.hasArg(OPT_stack_paint);
+  c.outputFile = args.getLastArgValue(OPT_o);
+  c.mapFile = args.getLastArgValue(OPT_map);
+  c.debugFile = args.getLastArgValue(OPT_debug_file);
+  c.creator =
+      macRomanOption("--creator", args.getLastArgValue(OPT_creator, "????"));
+  c.type = macRomanOption("--type", args.getLastArgValue(OPT_type, "APPL"));
+  c.searchPaths = args.getAllArgValues(OPT_L);
+  c.pefFile = args.getLastArgValue(OPT_pef);
+  c.entry = args.getLastArgValue(OPT_e, "main");
+  c.carbon = args.hasArg(OPT_carbon);
+  // The last --imports counts: a library's place in the index decides which
+  // library a name comes from, and two files have no common order.
+  if (const opt::Arg *a = args.getLastArg(OPT_imports)) {
+    c.importFile = a->getValue();
+    if (c.importFile.empty())
+      error("--imports: the file has no name");
   }
+  for (const opt::Arg *a : args.filtered(OPT_size)) {
+    uint32_t kb;
+    if (StringRef(a->getValue()).getAsInteger(10, kb) || kb > 0x3fffff)
+      error("--size " + StringRef(a->getValue()) +
+            ": bad memory partition size");
+    else
+      c.sizeKB = kb;
+    c.sizeGiven = true;
+  }
+  for (const opt::Arg *a : args.filtered(OPT_min_size)) {
+    uint32_t kb;
+    if (StringRef(a->getValue()).getAsInteger(10, kb) || kb > 0x3fffff)
+      error("--min-size " + StringRef(a->getValue()) +
+            ": bad memory partition size");
+    else
+      c.minSizeKB = kb;
+  }
+  for (const opt::Arg *a : args.filtered(OPT_stack))
+    if (StringRef(a->getValue()).getAsInteger(10, c.stack))
+      error("--stack " + StringRef(a->getValue()) + ": bad stack size");
+  for (const opt::Arg *a : args.filtered(OPT_grp_memory))
+    setMemoryOption(a->getOption().getPrefixedName(), a->getValue(), c.memory);
+  for (const opt::Arg *a : args.filtered(OPT_INPUT, OPT_l))
+    inputs.push_back((a->getOption().matches(OPT_l) ? "-l" : "") +
+                     std::string(a->getValue()));
   if (c.stack && c.stack < minStack)
     error("--stack " + Twine(c.stack) + ": the stack must be at least " +
           Twine(minStack) + " bytes");
@@ -231,11 +233,19 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
     error("no output file (-o)");
     return false;
   }
-  if (inputs.empty()) {
-    error("no input files");
-    return false;
+  checkOutputPaths({{"-o", c.outputFile},
+                    {"--pef", c.pefFile},
+                    {"--map", c.mapFile},
+                    {"--debug-file", c.debugFile}});
+  if (!c.outputFile.empty()) {
+    c.name = macFileName(args.getLastArgValue(OPT_name), c.outputFile);
+    // The cfrg resource gives the length in one byte.
+    if (c.name.size() > 255)
+      error("--name: the name is longer than 255 characters");
   }
-  return true;
+  if (inputs.empty())
+    error("no input files");
+  return errorCount() == 0;
 }
 
 // Read the symbol table of an XCOFF object for the global names. An object
@@ -298,6 +308,7 @@ void LinkerDriver::addFile(StringRef path) {
       return;
     }
     Error err = Error::success();
+    bool foreign = false;
     for (const Archive::Child &child : (*aOr)->children(err)) {
       Expected<MemoryBufferRef> member = child.getMemoryBufferRef();
       if (!member) {
@@ -306,8 +317,20 @@ void LinkerDriver::addFile(StringRef path) {
       }
       // Other members, such as the metadata of a Rust library, are not for
       // the linker.
-      if (identify_magic(member->getBuffer()) == file_magic::xcoff_object_32)
+      file_magic magic = identify_magic(member->getBuffer());
+      if (magic == file_magic::xcoff_object_32)
         pool.push_back({mb->getBufferIdentifier(), *member});
+      else if (magic == file_magic::bitcode ||
+               magic == file_magic::elf_relocatable ||
+               magic == file_magic::macho_object ||
+               magic == file_magic::coff_object ||
+               magic == file_magic::xcoff_object_64) {
+        if (!foreign)
+          warn(path + "(" + member->getBufferIdentifier() +
+               "): not a 32-bit XCOFF object; it and other such members are "
+               "not linked");
+        foreign = true;
+      }
     }
     if (err)
       error(path + ": " + toString(std::move(err)));
@@ -390,6 +413,8 @@ void LinkerDriver::readImports(StringRef path) {
     error(path + ": not an import index");
     return;
   }
+  if (ctx.arg.carbon && !libs->get("CarbonLib"))
+    error(path + ": has no CarbonLib, which --carbon needs");
   std::vector<StringRef> order;
   for (const auto &kv : *libs)
     if (ctx.arg.carbon || kv.first != "CarbonLib")
@@ -406,13 +431,23 @@ void LinkerDriver::readImports(StringRef path) {
       error(path + ": bad entry for " + lib);
       continue;
     }
-    bool weak = o->getBoolean("weak").value_or(false);
+    bool weak = false;
+    if (const json::Value *w = o->get("weak")) {
+      if (std::optional<bool> b = w->getAsBoolean())
+        weak = *b;
+      else
+        error(path + ": \"weak\" of " + lib + " is not true or false");
+    }
     for (StringRef kind : {"func", "data"}) {
       const json::Array *names = o->getArray(kind);
       if (!names)
         continue;
       for (const json::Value &n : *names) {
-        std::optional<StringRef> name = n.getAsString();
+        // An object has the name in the character set of its source file. That
+        // is Mac OS Roman where the library's name is not ASCII.
+        std::optional<std::string> name;
+        if (std::optional<StringRef> s = n.getAsString())
+          name = toMacRoman(*s);
         if (!name)
           continue;
         auto [it, inserted] = ctx.exports.try_emplace(*name, nullptr);
@@ -420,7 +455,7 @@ void LinkerDriver::readImports(StringRef path) {
           continue;
         auto *sym = make<ImportSym>();
         sym->lib = lib.str();
-        sym->name = name->str();
+        sym->name = *name;
         sym->func = kind == "func";
         sym->weak = weak;
         it->second = sym;
@@ -446,6 +481,13 @@ void LinkerDriver::resolveUndefined() {
     StringRef bare = s->name;
     bool code = bare.consume_front(".");
     bool toolbox = bare.consume_front(importPrefix);
+    // A call to a name that is data in the program is a mistake, not a call
+    // to a library's function of that name (Writer.cpp, resolve).
+    if (code && !toolbox) {
+      Symbol *data = symtabFind(bare);
+      if (data && data->kind == Symbol::Defined)
+        continue;
+    }
     auto it = ctx.exports.find(bare);
     if (it != ctx.exports.end()) {
       s->kind = Symbol::Imported;
@@ -566,9 +608,8 @@ void LinkerDriver::makeTables() {
   ctx.tableParts = {run};
   uint32_t pos = 0, bounds[4][2] = {};
   for (int t = 1; t <= 3; ++t) {
-    llvm::stable_sort(lists[t], [](const Entry &a, const Entry &b) {
-      return a.key < b.key;
-    });
+    llvm::stable_sort(
+        lists[t], [](const Entry &a, const Entry &b) { return a.key < b.key; });
     bounds[t][0] = pos;
     for (const Entry &e : lists[t]) {
       if (e.data) {
@@ -662,18 +703,18 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
 
   // The import index is imports.json in a library directory, unless
   // --imports names it.
-  if (c.importFiles.empty()) {
+  if (c.importFile.empty()) {
     for (const std::string &dir : c.searchPaths) {
       SmallString<128> p(dir);
       sys::path::append(p, "imports.json");
       if (sys::fs::exists(p)) {
-        c.importFiles.push_back(std::string(p));
+        c.importFile = std::string(p);
         break;
       }
     }
   }
-  for (const std::string &path : c.importFiles)
-    readImports(path);
+  if (!c.importFile.empty())
+    readImports(c.importFile);
 
   ctx.tables = make<InputCsect>();
   ctx.tables->name = "__array_tables";

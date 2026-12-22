@@ -40,8 +40,8 @@
 #include "llvm/Support/FileOutputBuffer.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/MathExtras.h"
-#include "llvm/Support/Path.h"
 #include <map>
+#include <optional>
 
 using namespace llvm;
 using namespace llvm::XCOFF;
@@ -102,10 +102,11 @@ private:
   std::vector<uint8_t> makeDebugFile();
 
   std::vector<InputCsect *> code, data, toc, bss;
-  DenseMap<InputCsect *, InputCsect *> alias; // merged TOC entries
-  std::vector<ImportSym *> glued;             // imports that need glue
-  DenseMap<ImportSym *, uint32_t> glueAddr;   // in the code section
-  DenseMap<ImportSym *, uint32_t> glueSlot;   // in the data section
+  DenseMap<InputCsect *, InputCsect *> alias;  // merged TOC entries
+  DenseMap<const ObjFile *, uint32_t> anchors; // each object's TOC address
+  std::vector<ImportSym *> glued;              // imports that need glue
+  DenseMap<ImportSym *, uint32_t> glueAddr;    // in the code section
+  DenseMap<ImportSym *, uint32_t> glueSlot;    // in the data section
   uint32_t tocBase = 0; // where r2 points, in the data section
   uint32_t tocBias = 0;
   uint32_t dataInit = 0; // size of the data that the file holds
@@ -156,8 +157,9 @@ Target Writer::resolve(const ObjFile *f, uint32_t symIdx) {
     error(toString(f) + ": reference to absolute symbol " + s->name);
     break;
   default:
-    // A symbol that nothing defines is 0 when every reference to it is weak.
-    if (s->referencedStrongly && undefined.insert(s).second) {
+    // A symbol that nothing defines is 0 where the reference to it is weak.
+    // Another object can have a strong one, in code that was removed.
+    if (!ref.weak && undefined.insert(s).second) {
       Symbol *desc = s->name.starts_with(".")
                          ? xcoff::symtabFind(s->name.drop_front())
                          : nullptr;
@@ -165,7 +167,11 @@ Target Writer::resolve(const ObjFile *f, uint32_t symIdx) {
         error(toString(f) + ": " + s->name + " has no code entry point");
       else
         error("undefined symbol: " + s->name + "\n>>> referenced by " +
-              toString(f));
+              toString(f) +
+              (ctx.arg.importFile.empty()
+                   ? "\n>>> no import index was read: a function of Mac OS "
+                     "needs --imports"
+                   : ""));
     }
     break;
   }
@@ -174,6 +180,8 @@ Target Writer::resolve(const ObjFile *f, uint32_t symIdx) {
 
 // Decide which section each live csect goes to.
 void Writer::layout() {
+  // The loader aligns a section to 16 bytes, whatever its header asks for.
+  bool warned = false;
   auto classify = [&](InputCsect *c) {
     if (!c->live)
       return;
@@ -207,30 +215,55 @@ void Writer::layout() {
     c->out = OutKind::Data;
     data.push_back(c);
   };
+  auto checkAlign = [&](const InputCsect *c) {
+    if (c->alignLog2 <= 4 || warned)
+      return;
+    warned = true;
+    warn(where(c) + ": needs an alignment of " + Twine(1ull << c->alignLog2) +
+         " bytes, but Mac OS aligns the data section to 16 only");
+  };
   // The tables first, their pieces together (Driver.cpp, makeTables).
   llvm::DenseSet<InputCsect *> parts(ctx.tableParts.begin(),
                                      ctx.tableParts.end());
   for (InputCsect *c : ctx.tableParts)
     classify(c);
-  for (ObjFile *f : xcoff::ctx.objects)
-    for (InputCsect *c : f->csects)
+  for (ObjFile *f : xcoff::ctx.objects) {
+    for (InputCsect *c : f->csects) {
       if (!parts.count(c))
         classify(c);
+      if (c->isTOCAnchor())
+        anchors[f] = c->oldAddr;
+    }
+  }
 
-  uint32_t pos = 0;
-  for (InputCsect *c : code) {
-    pos = alignTo(pos, 1u << c->alignLog2);
+  // Give c the next address. Positions have 64 bits, to find a section that is
+  // too large before anything is written.
+  uint64_t pos = 0;
+  auto place = [&](InputCsect *c) {
+    pos = alignTo(pos, 1ull << c->alignLog2);
     c->outAddr = pos;
     pos += c->size;
-  }
+  };
+  auto tooLarge = [&](StringRef section) {
+    if (pos <= 0x7fffffff)
+      return false;
+    error("the " + section + " section is too large (" + Twine(pos) +
+          " bytes)");
+    return true;
+  };
+  for (InputCsect *c : code)
+    place(c);
+  if (tooLarge("code"))
+    return;
   uint32_t glueBase = alignTo(pos, 4);
 
   pos = 0;
   for (InputCsect *c : data) {
-    pos = alignTo(pos, 1u << c->alignLog2);
-    c->outAddr = pos;
-    pos += c->size;
+    checkAlign(c);
+    place(c);
   }
+  if (tooLarge("data"))
+    return;
   pos = alignTo(pos, 4);
   tocBase = pos;
 
@@ -240,12 +273,16 @@ void Writer::layout() {
     return a->isTOCAnchor() && !b->isTOCAnchor();
   });
   for (InputCsect *c : toc) {
+    checkAlign(c);
+    if (!c->isTOCAnchor())
+      pos = alignTo(pos, 1ull << c->alignLog2);
     // Leave out the word that r2 points to (see the top of this file).
     if (!c->isTOCAnchor() && (pos == tocBase || pos == tocBase + tocReach))
-      pos += 4;
+      pos = alignTo(pos + 4, 1ull << c->alignLog2);
     c->outAddr = pos;
     pos += c->size;
   }
+  pos = alignTo(pos, 4);
   for (auto [c, first] : alias)
     c->outAddr = first->outAddr;
 
@@ -284,12 +321,15 @@ void Writer::layout() {
   tocBias = tocSize > tocReach ? tocReach : 0;
   tocBase += tocBias;
 
+  if (tooLarge("data"))
+    return;
   dataInit = pos;
   for (InputCsect *c : bss) {
-    pos = alignTo(pos, 1u << c->alignLog2);
-    c->outAddr = pos;
-    pos += c->size;
+    checkAlign(c);
+    place(c);
   }
+  if (tooLarge("data"))
+    return;
   dataSize = alignTo(pos, 4);
 
   codeImg.assign(codeSize, 0);
@@ -306,8 +346,7 @@ void Writer::mergeTOC() {
   std::vector<InputCsect *> kept;
   for (InputCsect *c : toc) {
     bool plain = c->smc == XMC_TC && c->size == 4 && c->relocs.size() == 1 &&
-                 c->relocs[0].type == R_POS &&
-                 c->relocs[0].bitLength() == 32 &&
+                 c->relocs[0].type == R_POS && c->relocs[0].bitLength() == 32 &&
                  c->relocs[0].vaddr == c->oldAddr && c->data.size() == 4;
     if (!plain) {
       kept.push_back(c);
@@ -341,9 +380,19 @@ void Writer::applyRelocs(InputCsect *c) {
   // A word that is the difference of two symbols has an R_POS and an R_NEG
   // at the same address. It needs no loader relocation.
   DenseMap<uint32_t, uint32_t> negs;
-  for (const xcoff::Reloc &r : c->relocs)
-    if (r.type == R_NEG)
-      negs[r.vaddr] = r.symIdx;
+  DenseSet<uint32_t> words;
+  for (const xcoff::Reloc &r : c->relocs) {
+    if (r.bitLength() != 32)
+      continue;
+    if (r.type == R_POS && !words.insert(r.vaddr).second)
+      error(where(c, r.vaddr - c->oldAddr) + ": two pointers in one place");
+    else if (r.type == R_NEG && !negs.try_emplace(r.vaddr, r.symIdx).second)
+      error(where(c, r.vaddr - c->oldAddr) + ": two symbols are subtracted");
+  }
+  for (auto [vaddr, sym] : negs)
+    if (!words.count(vaddr))
+      error(where(c, vaddr - c->oldAddr) +
+            ": a symbol is subtracted from a word that is not a pointer");
 
   // The offset of a target in its section. A reference to the TOC anchor
   // means where r2 points.
@@ -355,8 +404,11 @@ void Writer::applyRelocs(InputCsect *c) {
     uint32_t off = r.vaddr - c->oldAddr;
     uint8_t *p = at(c, off);
     unsigned bits = r.bitLength();
+    if (r.type == R_REF)
+      continue; // only keeps its target in the program
     Target t = resolve(f, r.symIdx);
-    uint32_t symValue = f->syms[r.symIdx].value;
+    const SymRef &ref = f->syms[r.symIdx];
+    uint32_t symValue = ref.value;
 
     if (r.type == R_NEG && bits == 32)
       continue; // with its R_POS
@@ -372,8 +424,7 @@ void Writer::applyRelocs(InputCsect *c) {
         error(where(c, off) + ": difference of symbols in two sections");
         continue;
       }
-      uint32_t addend =
-          read32be(p) - (symValue - f->syms[negs[r.vaddr]].value);
+      uint32_t addend = read32be(p) - (symValue - f->syms[negs[r.vaddr]].value);
       write32be(p, address(t) - address(n) + addend);
       continue;
     }
@@ -425,7 +476,14 @@ void Writer::applyRelocs(InputCsect *c) {
         error(where(c, off) + ": TOC reference to a symbol outside the TOC");
         continue;
       }
-      int64_t v = (int64_t)t.csect->outAddr + t.offset - tocBase;
+      // The field holds the offset in the object's own TOC. What it has more
+      // than that is an addend.
+      int64_t addend = 0;
+      // The object's own TOC starts at its anchor.
+      auto anchor = anchors.find(f);
+      if (ref.csect && anchor != anchors.end())
+        addend = SignExtend64<16>(read16be(p) - (symValue - anchor->second));
+      int64_t v = (int64_t)t.csect->outAddr + t.offset + addend - tocBase;
       if (!isInt<16>(v)) {
         error(where(c, off) + ": TOC offset out of range");
         continue;
@@ -440,6 +498,18 @@ void Writer::applyRelocs(InputCsect *c) {
       uint32_t dest;
       if (t.kind == Target::Import) {
         dest = glueAddr.lookup(t.import);
+        if (!(read32be(p) & 1)) {
+          // The import would return to this function's caller, with the
+          // library's TOC in r2.
+          error(where(c, off) + ": branch to import " + t.import->name +
+                " that is not a call");
+          continue;
+        }
+        if ((read32be(p) - (symValue - r.vaddr)) & 0x03fffffc) {
+          error(where(c, off) + ": call to import " + t.import->name +
+                " plus an offset");
+          continue;
+        }
         // The instruction after the call restores r2, which the glue saved.
         if (off + 8 > c->size) {
           error(where(c, off) + ": call to import " + t.import->name +
@@ -460,6 +530,11 @@ void Writer::applyRelocs(InputCsect *c) {
           continue;
         }
         dest = t.csect->outAddr + t.offset;
+        // As for the TOC: what the field has more than the distance in the
+        // object is an addend.
+        int64_t old = (int64_t)symValue - r.vaddr;
+        if (isInt<26>(old))
+          dest += SignExtend64<26>((read32be(p) & 0x03fffffc) - old);
       }
       int64_t disp = (int64_t)dest - (c->outAddr + off);
       if (!isInt<26>(disp)) {
@@ -485,8 +560,8 @@ std::vector<uint16_t> Writer::relocInstructions() {
   for (auto it = fixups.begin(); it != fixups.end();) {
     uint32_t addr = it->first;
     const Fixup &fx = it->second;
-    if (addr & 3) {
-      error("unaligned pointer at data+0x" + utohexstr(addr));
+    if (addr < pos) {
+      error("two pointers overlap at data+0x" + utohexstr(addr));
       return out;
     }
     if (addr != pos) {
@@ -555,8 +630,13 @@ std::vector<uint8_t> Writer::makeLoader() {
     return off;
   };
   std::vector<uint32_t> libNames;
-  for (StringRef lib : libs)
-    libNames.push_back(addString(lib));
+  for (StringRef lib : libs) {
+    std::optional<std::string> name = toMacRoman(lib);
+    if (!name)
+      error("the library name " + lib +
+            " has a character that Mac OS Roman does not have");
+    libNames.push_back(addString(name.value_or("")));
+  }
   std::vector<uint32_t> symWords;
   for (ImportSym *s : syms) {
     uint32_t cls = s->func ? 2 : 1; // a descriptor (TVector), or data
@@ -580,7 +660,7 @@ std::vector<uint8_t> Writer::makeLoader() {
   Symbol *entry = xcoff::symtabFind(ctx.arg.entry);
   write32be(p + 0, 1); // the main symbol is in the data section
   write32be(p + 4, entry->csect->outAddr + entry->offset);
-  write32be(p + 8, -1); // no initialization function
+  write32be(p + 8, -1);  // no initialization function
   write32be(p + 16, -1); // no termination function
   write32be(p + 24, libs.size());
   write32be(p + 28, syms.size());
@@ -648,8 +728,8 @@ std::vector<uint8_t> Writer::makePEF() {
 void Writer::setStack() {
   constexpr uint32_t magic = 0x5354414b;
   Symbol *s = xcoff::symtabFind("__mac_stack_config");
-  if (!s || s->kind != Symbol::Defined || !s->csect->live ||
-      isCode(s->csect) || s->csect->out == OutKind::Bss) {
+  if (!s || s->kind != Symbol::Defined || !s->csect->live || isCode(s->csect) ||
+      s->csect->out == OutKind::Bss) {
     if (ctx.arg.stackPaint)
       error("--stack-paint needs the C library (its __mac_stack_config)");
     return;
@@ -699,16 +779,18 @@ void Writer::setMemoryPlan() {
   uint32_t at = s->csect->outAddr + s->offset;
   MutableArrayRef<uint8_t> config;
   if (at <= img.size())
-    config = MutableArrayRef<uint8_t>(img).drop_front(at).take_front(
-        objectSize(s));
+    config =
+        MutableArrayRef<uint8_t>(img).drop_front(at).take_front(objectSize(s));
   Config &c = ctx.arg;
   applyMemoryPlan(MemCpu::PPC, config, c.memory, dataSize, c.stack, threads,
                   c.sizeGiven, c.sizeKB, c.minSizeKB);
 }
 
 // Stop when the partition options cannot work, or when the minimum partition
-// cannot hold the data section, the stack and the least heap. The code is
-// loaded outside the partition.
+// cannot hold the data section. That it also holds the stack and the least
+// heap is an error for a program that says how it uses the partition (the
+// options for that, or the C library's structures), and else a warning. The
+// code is loaded outside the partition.
 void Writer::checkMemory() {
   const Config &c = ctx.arg;
   if (c.sizeKB == 0) {
@@ -725,14 +807,21 @@ void Writer::checkMemory() {
   uint64_t need = (uint64_t)dataSize + c.stack + minHeap;
   if (need <= (uint64_t)least * 1024)
     return;
-  error("a partition of " + Twine(least) +
-        " KiB cannot hold the program's data section (" + Twine(dataSize) +
-        " bytes), " +
-        (c.stack ? "the stack (" + Twine(c.stack) + " bytes) and " : Twine()) +
-        Twine(minHeap / 1024) +
-        " KiB of heap: give --size (and --min-size) of at least " +
-        Twine((need + 1023) / 1024) + " KiB" +
-        (c.stack ? ", or a smaller --stack" : ""));
+  auto has = [](StringRef name) {
+    Symbol *s = xcoff::symtabFind(name);
+    return s && s->kind == Symbol::Defined && s->csect->live;
+  };
+  bool strict = c.minSizeKB || c.stack || dataSize > (uint64_t)least * 1024 ||
+                has(memoryConfigName) || has("__mac_stack_config");
+  auto report = [&](const Twine &msg) { strict ? error(msg) : warn(msg); };
+  report("a partition of " + Twine(least) +
+         " KiB cannot hold the program's data section (" + Twine(dataSize) +
+         " bytes), " +
+         (c.stack ? "the stack (" + Twine(c.stack) + " bytes) and " : Twine()) +
+         Twine(minHeap / 1024) + " KiB of heap: give --size " +
+         (c.minSizeKB ? "and --min-size " : "") + "of at least " +
+         Twine((need + 1023) / 1024) + " KiB" +
+         (c.stack ? ", or a smaller --stack" : ""));
 }
 
 // The addresses that the debug file gives the two PEF sections. They are
@@ -849,8 +938,7 @@ std::vector<uint8_t> Writer::makeDebugFile() {
       if (c->isTOCAnchor())
         anchorSym = syms.size();
       csectSym[c] = syms.size();
-      int16_t sn =
-          isCode(c) ? snText : c->out == OutKind::Bss ? snBss : snData;
+      int16_t sn = isCode(c) ? snText : c->out == OutKind::Bss ? snBss : snData;
       uint8_t type = c->out == OutKind::Bss ? XTY_CM : XTY_SD;
       // The anchor's value is what r2 holds.
       uint32_t value = debugAddr(c, 0) + (c->isTOCAnchor() ? tocBias : 0);
@@ -896,8 +984,8 @@ std::vector<uint8_t> Writer::makeDebugFile() {
       {".bss", debugDataBase + dataInit, dataSize - dataInit, STYP_BSS, {}},
   };
   for (const Dwarf &d : dwarf)
-    sections.push_back({d.name, 0, (uint32_t)d.body.size(),
-                        STYP_DWARF | d.subtype, d.body});
+    sections.push_back(
+        {d.name, 0, (uint32_t)d.body.size(), STYP_DWARF | d.subtype, d.body});
 
   constexpr uint32_t fileHeaderSize = 20, sectionHeaderSize = 40;
   uint64_t pos = fileHeaderSize + sectionHeaderSize * sections.size();
@@ -1026,22 +1114,20 @@ void Writer::run() {
     return;
 
   const Config &c = ctx.arg;
-  if (!c.pefFile.empty())
-    writeFile(c.pefFile, pef);
+  std::vector<uint8_t> macFile;
   if (!c.outputFile.empty()) {
-    std::string name = c.name;
-    if (name.empty())
-      name = sys::path::stem(c.outputFile).str();
     Resource resources[] = {
-        {"cfrg", 0, makeCfrg(name, c.stack)},
+        {"cfrg", 0, makeCfrg(c.name, c.stack)},
         {"SIZE", -1,
          makeSize(c.sizeKB, c.minSizeKB.value_or(c.sizeKB), c.backgroundOnly)},
     };
-    writeFile(c.outputFile,
-              makeMacBinary(name, c.type, c.creator, pef,
-                            makeResourceFork(resources)));
+    macFile = makeMacBinary(c.name, c.type, c.creator, pef,
+                            makeResourceFork(resources));
+    if (errorCount())
+      return;
   }
 
+  // The program comes last: when another output fails, there is none.
   if (!c.debugFile.empty()) {
     std::vector<uint8_t> debug = makeDebugFile();
     if (errorCount())
@@ -1071,6 +1157,14 @@ void Writer::run() {
          << format_hex_no_prefix(sizeof(glue), 8) << ' ' << s->name << ' '
          << s->lib << '\n';
   }
+  if (errorCount())
+    return;
+  if (!c.pefFile.empty())
+    writeFile(c.pefFile, pef);
+  if (!c.outputFile.empty() && !errorCount())
+    writeFile(c.outputFile, macFile);
+  if (errorCount())
+    return;
 
   if (c.verbose) {
     std::vector<StringRef> libs;

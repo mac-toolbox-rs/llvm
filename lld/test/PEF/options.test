@@ -1,0 +1,99 @@
+; RUN: rm -rf %t && split-file %s %t && cd %t
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj a.ll -o a.o
+
+; RUN: pef-ld --help | FileCheck %s --check-prefix=HELP
+; RUN: pef-ld -h | FileCheck %s --check-prefix=HELP
+; HELP: USAGE: pef-ld [options] file...
+; HELP: --imports <file>
+
+;; A misspelled option is an error, and nothing is written.
+; RUN: not pef-ld -o no.bin a.o --backgroud-only -x --name 2>&1 | FileCheck %s --check-prefix=UNKNOWN
+; RUN: not ls no.bin
+; UNKNOWN: error: missing argument to --name
+; UNKNOWN: error: unknown argument '--backgroud-only', did you mean '--background-only'
+; UNKNOWN: error: unknown argument '-x'
+
+;; An empty argument is not an input, unless it is an option's value. All
+;; arguments after "--" are inputs.
+; RUN: not pef-ld -o no.bin a.o "" 2>&1 | FileCheck %s --check-prefix=EMPTY
+; RUN: not pef-ld -o no.bin a.o --imports "" 2>&1 | FileCheck %s --check-prefix=NOIMP
+; RUN: pef-ld -o y.bin --map "" -- a.o 2>&1 | count 0
+; EMPTY: error: an argument is empty: an input needs a name
+; NOIMP: error: --imports: the file has no name
+
+;; Every value of an option is checked, though the last one counts.
+; RUN: not pef-ld -o no.bin a.o --size bad --size 100 --stack x --stack 20000 2>&1 | FileCheck %s --check-prefix=BAD
+; BAD: error: --size bad: bad memory partition size
+; BAD: error: --stack x: bad stack size
+
+;; Names, types and creators are in Mac OS Roman: e with an acute accent is
+;; 0x8e, and TRADE MARK SIGN 0xaa.
+; RUN: env SOURCE_DATE_EPOCH=0 pef-ld -o n.bin a.o --name Café --creator=AB™D --type Tést
+; RUN: od -A d -t x1 -N 128 n.bin | FileCheck %s --check-prefix=NAME
+; RUN: env SOURCE_DATE_EPOCH=0 pef-ld -o Café.bin a.o --creator=AB™D --type Tést
+; RUN: cmp n.bin Café.bin
+; NAME: 0000000 00 04 43 61 66 8e 00
+; NAME: 0000064 00 54 8e 73 74 41 42 aa 44
+;; The dates are 1970-01-01 in seconds from 1904, and the header has a CRC.
+; NAME: 0000080 {{.*}} 7c 25 b0 80 7c
+; NAME: 0000112 {{.*}} 81 81 {{[0-9a-f]+ [0-9a-f]+}} 00 00
+; RUN: not pef-ld -o no.bin a.o --creator 日 2>&1 | FileCheck %s --check-prefix=CREATOR
+; CREATOR: error: --creator 日: has a character that Mac OS Roman does not have (U+65E5)
+; RUN: not pef-ld -o no.bin a.o --name 日本 2>&1 | FileCheck %s --check-prefix=ROMAN
+; ROMAN: error: --name 日本: has a character that Mac OS Roman does not have (U+65E5)
+; RUN: not pef-ld -o 日本.bin a.o 2>&1 | FileCheck %s --check-prefix=STEM
+; STEM: error: the name of the output file, 日本, has a character that Mac OS Roman does not have (U+65E5): give --name
+; RUN: %python -c "print('--name ' + 'x' * 256)" > long.rsp
+; RUN: not pef-ld -o no.bin a.o @long.rsp 2>&1 | FileCheck %s --check-prefix=LONG
+; LONG: error: --name: the name is longer than 255 characters
+
+;; A leading dot does not start an extension.
+; RUN: pef-ld -o .bin a.o && od -A d -t x1 -N 16 .bin | FileCheck %s --check-prefix=DOT
+; DOT: 0000000 00 04 2e 62 69 6e 00
+
+; RUN: env SOURCE_DATE_EPOCH=now not pef-ld -o no.bin a.o 2>&1 | FileCheck %s --check-prefix=EPOCH
+; EPOCH: error: SOURCE_DATE_EPOCH is not a number: now
+
+;; The program is written last, so not when another output fails.
+; RUN: not pef-ld -o no.bin a.o --map none/map 2>&1 | FileCheck %s --check-prefix=MAP
+; MAP: error: cannot open none/map
+; RUN: not pef-ld -o no.bin a.o --pef no.bin 2>&1 | FileCheck %s --check-prefix=SAME
+; SAME: error: -o and --pef write the same file: no.bin
+; RUN: not pef-ld -o no.bin a.o --map ./no.bin 2>&1 | FileCheck %s --check-prefix=SAME2
+; SAME2: error: -o and --map write the same file: ./no.bin
+; RUN: not ls no.bin
+
+;; The import index.
+; RUN: not pef-ld -o no.bin a.o --imports weak.json 2>&1 | FileCheck %s --check-prefix=WEAK
+; WEAK: error: weak.json: "weak" of ThreadsLib is not true or false
+; RUN: not pef-ld -o no.bin a.o --carbon --imports none.json 2>&1 | FileCheck %s --check-prefix=CARBON
+; CARBON: error: none.json: has no CarbonLib, which --carbon needs
+;; The last --imports counts.
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj call.ll -o call.o
+; RUN: pef-ld -o c.bin --pef c.pef call.o --imports x.json --imports y.json
+; RUN: %python %S/Inputs/pefdump.py c.pef | FileCheck %s --check-prefix=LAST
+; LAST: library Y flags
+; RUN: not pef-ld -o no.bin call.o 2>&1 | FileCheck %s --check-prefix=NOINDEX
+; NOINDEX: error: undefined symbol: .f
+; NOINDEX: >>> no import index was read: a function of Mac OS needs --imports
+
+;--- a.ll
+target triple = "powerpc-apple-macos9"
+define i32 @main() {
+  ret i32 0
+}
+;--- call.ll
+target triple = "powerpc-apple-macos9"
+declare void @f()
+define i32 @main() {
+  call void @f()
+  ret i32 0
+}
+;--- weak.json
+{"ThreadsLib": {"func": [], "data": [], "weak": 1}}
+;--- none.json
+{"ThreadsLib": {"func": [], "data": []}}
+;--- x.json
+{"X": {"func": ["f"], "data": []}}
+;--- y.json
+{"Y": {"func": ["f"], "data": []}}

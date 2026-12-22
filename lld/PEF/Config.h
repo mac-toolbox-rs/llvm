@@ -44,16 +44,16 @@ struct ImportRef {
 
 struct Config {
   std::string outputFile;
-  std::string pefFile; // also write the bare PEF container here
-  std::string mapFile; // write where each csect went here
+  std::string pefFile;   // also write the bare PEF container here
+  std::string mapFile;   // write where each csect went here
   std::string debugFile; // write the symbols and the DWARF here, as XCOFF
   std::string entry = "main";
-  std::string name;
+  std::string name; // these three in Mac OS Roman
   std::string creator = "????";
   std::string type = "APPL";
-  std::vector<std::string> importFiles;
+  std::string importFile;
   std::vector<std::string> searchPaths;
-  uint32_t sizeKB = 2048;           // the partition the program asks for
+  uint32_t sizeKB = 2048;            // the partition the program asks for
   bool sizeGiven = false;            // --size was given
   std::optional<uint32_t> minSizeKB; // the least it accepts: sizeKB if unset
   MemoryOptions memory;              // the C library's memory plan
