@@ -7,6 +7,16 @@
 ; RUN: not code-ld -o no.bin a.o --backgroud-only 2>&1 | FileCheck %s --check-prefix=UNKNOWN
 ; UNKNOWN: error: unknown argument '--backgroud-only', did you mean '--background-only'
 
+;; "code" alone does not make lld this linker, but the whole name does.
+; RUN: %python -c "import os, shutil; [os.symlink(shutil.which('lld'), n) for n in ('m68k-code-ld', 'code-ld-24', 'Code-LD', 'code-gnu')]"
+; RUN: ./m68k-code-ld --version | FileCheck %s --check-prefix=VERSION
+; RUN: ./code-ld-24 --version | FileCheck %s --check-prefix=VERSION
+; RUN: ./Code-LD --version | FileCheck %s --check-prefix=VERSION
+; RUN: ./code-gnu --version | FileCheck %s --check-prefix=GNU
+; RUN: lld -flavor maccode --version | FileCheck %s --check-prefix=VERSION
+; VERSION: (classic Mac OS 68k linker)
+; GNU: compatible with GNU linkers
+
 ;; The name, the type and creator, and the type of a code resource are in Mac
 ;; OS Roman.
 ; RUN: code-ld -o n.bin a.o --name Café --creator=AB™D --type Tést --code-resource=é,-5

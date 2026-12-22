@@ -20,7 +20,7 @@
 //  - lld-link:  COFF (Windows)
 //  - ld-wasm:   WebAssembly
 //  - ld-xcoff:  XCOFF (AIX)
-//  - ld-pef:    PEF (classic Mac OS on PowerPC)
+//  - pef-ld:    PEF (classic Mac OS on PowerPC)
 //  - code-ld:   CODE resources (classic Mac OS on 68k)
 //
 // lld can be invoked as "lld" along with "-flavor" option. This is for
