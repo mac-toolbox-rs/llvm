@@ -267,7 +267,7 @@ std::error_code Process::SafelyCloseFileDescriptor(int FD) {
     return errnoAsErrorCode();
 
     // Atomically swap our current signal mask with a full mask.
-#if LLVM_ENABLE_THREADS
+#if LLVM_ENABLE_THREADS && !defined(LLVM_CLASSIC_MACOS)
   if (int EC = pthread_sigmask(SIG_SETMASK, &FullSet, &SavedSet))
     return std::error_code(EC, std::generic_category());
 #else
@@ -282,7 +282,7 @@ std::error_code Process::SafelyCloseFileDescriptor(int FD) {
     ErrnoFromClose = errno;
   // Restore the signal mask back to what we saved earlier.
   int EC = 0;
-#if LLVM_ENABLE_THREADS
+#if LLVM_ENABLE_THREADS && !defined(LLVM_CLASSIC_MACOS)
   EC = pthread_sigmask(SIG_SETMASK, &SavedSet, nullptr);
 #else
   if (sigprocmask(SIG_SETMASK, &SavedSet, nullptr) < 0)
@@ -329,7 +329,7 @@ static unsigned getColumns(int FileID) {
   // instead if it isn't available.
   unsigned Columns = 0;
 
-#if defined(HAVE_SYS_IOCTL_H) && !defined(__sun__)
+#if defined(HAVE_SYS_IOCTL_H) && !defined(__sun__) && !defined(LLVM_CLASSIC_MACOS)
   struct winsize ws;
   if (ioctl(FileID, TIOCGWINSZ, &ws) == 0)
     Columns = ws.ws_col;
