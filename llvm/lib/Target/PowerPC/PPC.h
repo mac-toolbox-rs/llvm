@@ -59,6 +59,38 @@ class ModulePass;
   };
 
   FunctionPass *createPPCEarlyReturnLegacyPass();
+
+  /// Classic Mac OS: mark the AltiVec registers a function uses in VRSAVE.
+  class PPCMacVRSAVEInsertPass
+      : public RequiredPassInfoMixin<PPCMacVRSAVEInsertPass> {
+  public:
+    PreservedAnalyses run(MachineFunction &MF,
+                          MachineFunctionAnalysisManager &MFAM);
+  };
+
+  class PPCMacVRSAVEPlacePass
+      : public RequiredPassInfoMixin<PPCMacVRSAVEPlacePass> {
+  public:
+    PreservedAnalyses run(MachineFunction &MF,
+                          MachineFunctionAnalysisManager &MFAM);
+    MachineFunctionProperties getRequiredProperties() const {
+      return MachineFunctionProperties().setNoVRegs();
+    }
+  };
+
+  class PPCMacVRSAVEExpandPass
+      : public RequiredPassInfoMixin<PPCMacVRSAVEExpandPass> {
+  public:
+    PreservedAnalyses run(MachineFunction &MF,
+                          MachineFunctionAnalysisManager &MFAM);
+    MachineFunctionProperties getRequiredProperties() const {
+      return MachineFunctionProperties().setNoVRegs();
+    }
+  };
+
+  FunctionPass *createPPCMacVRSAVEInsertLegacyPass();
+  FunctionPass *createPPCMacVRSAVEPlaceLegacyPass();
+  FunctionPass *createPPCMacVRSAVEExpandLegacyPass();
   FunctionPass *createPPCVSXWACCCopyPass();
   FunctionPass *createPPCVSXFMAMutatePass();
   FunctionPass *createPPCVSXSwapRemovalPass();
@@ -115,6 +147,9 @@ class ModulePass;
   void initializePPCLoopInstrFormPrepPass(PassRegistry&);
   void initializePPCTOCRegDepsLegacyPass(PassRegistry &);
   void initializePPCEarlyReturnLegacyPass(PassRegistry &);
+  void initializePPCMacVRSAVEInsertLegacyPass(PassRegistry &);
+  void initializePPCMacVRSAVEPlaceLegacyPass(PassRegistry &);
+  void initializePPCMacVRSAVEExpandLegacyPass(PassRegistry &);
   void initializePPCVSXWACCCopyPass(PassRegistry &);
   void initializePPCVSXFMAMutatePass(PassRegistry&);
   void initializePPCVSXSwapRemovalPass(PassRegistry&);

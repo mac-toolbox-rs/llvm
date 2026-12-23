@@ -61,6 +61,7 @@ protected:
   void addILPOpts(PassManagerWrapper &PMW) override;
   void addMachineSSAOptimization(PassManagerWrapper &PMW) override;
   void addPreRegAlloc(PassManagerWrapper &PMW) override;
+  void addPostRegAlloc(PassManagerWrapper &PMW) override;
   void addPreSched2(PassManagerWrapper &PMW) override;
   void addPreEmitPass(PassManagerWrapper &PMW) override;
   void addPreEmitPass2(PassManagerWrapper &PMW) override;
@@ -224,6 +225,13 @@ void PPCCodeGenPassBuilder::addPreRegAlloc(PassManagerWrapper &PMW) {
   }
   if (getTM().getCLOpts().extra_toc_reg_deps)
     addMachineFunctionPass(PPCTOCRegDepsPass(), PMW);
+  if (getTM().getTargetTriple().isOSMacOSClassic())
+    addMachineFunctionPass(PPCMacVRSAVEInsertPass(), PMW);
+}
+
+void PPCCodeGenPassBuilder::addPostRegAlloc(PassManagerWrapper &PMW) {
+  if (getTM().getTargetTriple().isOSMacOSClassic())
+    addMachineFunctionPass(PPCMacVRSAVEPlacePass(), PMW);
 }
 
 void PPCCodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {
@@ -232,6 +240,8 @@ void PPCCodeGenPassBuilder::addPreSched2(PassManagerWrapper &PMW) {
 }
 
 void PPCCodeGenPassBuilder::addPreEmitPass(PassManagerWrapper &PMW) {
+  if (getTM().getTargetTriple().isOSMacOSClassic())
+    addMachineFunctionPass(PPCMacVRSAVEExpandPass(), PMW);
   // TODO(XFabian): Add PPCPreEmitPeepholePass
 
   if (getOptLevel() != CodeGenOptLevel::None)
