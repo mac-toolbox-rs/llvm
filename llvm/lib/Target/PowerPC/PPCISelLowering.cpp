@@ -13833,6 +13833,12 @@ SDValue PPCTargetLowering::LowerUCMP(SDValue Op, SelectionDAG &DAG) const {
     A = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i64, A);
     B = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i64, B);
     OpVT = MVT::i64;
+  } else if (OpVT == MVT::i1) {
+    // With CR bits i1 is a legal type, but the carry instructions work on
+    // registers.
+    A = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i32, A);
+    B = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i32, B);
+    OpVT = MVT::i32;
   }
 
   // First compute diff = A - B.
