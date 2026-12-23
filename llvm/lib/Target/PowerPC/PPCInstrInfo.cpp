@@ -2182,6 +2182,9 @@ bool PPCInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
   case PPC::MFFS:
   case PPC::MTFSF:
   case PPC::FENCE:
+  // Classic Mac OS: the AltiVec registers keep their contents only while their
+  // bits are set in VRSAVE.
+  case PPC::MTVRSAVE:
     return true;
   }
   // Windows NT: keep the prologue together, before the end label that the

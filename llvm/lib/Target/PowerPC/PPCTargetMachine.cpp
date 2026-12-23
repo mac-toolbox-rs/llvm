@@ -65,6 +65,9 @@ LLVMInitializePowerPCTarget() {
   initializePPCLoopInstrFormPrepPass(PR);
   initializePPCTOCRegDepsLegacyPass(PR);
   initializePPCEarlyReturnLegacyPass(PR);
+  initializePPCMacVRSAVEInsertLegacyPass(PR);
+  initializePPCMacVRSAVEPlaceLegacyPass(PR);
+  initializePPCMacVRSAVEExpandLegacyPass(PR);
   initializePPCVSXWACCCopyPass(PR);
   initializePPCVSXFMAMutatePass(PR);
   initializePPCVSXSwapRemovalPass(PR);
@@ -358,6 +361,7 @@ public:
   bool addInstSelector() override;
   void addMachineSSAOptimization() override;
   void addPreRegAlloc() override;
+  void addPostRegAlloc() override;
   void addPreSched2() override;
   void addPreEmitPass() override;
   void addPreEmitPass2() override;
@@ -493,6 +497,13 @@ void PPCPassConfig::addPreRegAlloc() {
     addPass(createPPCTLSDynamicCallPass());
   if (CLOpts.extra_toc_reg_deps)
     addPass(createPPCTOCRegDepsLegacyPass());
+  if (TM->getTargetTriple().isOSMacOSClassic())
+    addPass(createPPCMacVRSAVEInsertLegacyPass());
+}
+
+void PPCPassConfig::addPostRegAlloc() {
+  if (TM->getTargetTriple().isOSMacOSClassic())
+    addPass(createPPCMacVRSAVEPlaceLegacyPass());
 }
 
 void PPCPassConfig::addPreSched2() {
@@ -501,6 +512,8 @@ void PPCPassConfig::addPreSched2() {
 }
 
 void PPCPassConfig::addPreEmitPass() {
+  if (TM->getTargetTriple().isOSMacOSClassic())
+    addPass(createPPCMacVRSAVEExpandLegacyPass());
   addPass(createPPCPreEmitPeepholePass());
 
   if (getOptLevel() != CodeGenOptLevel::None)

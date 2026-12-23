@@ -1165,6 +1165,10 @@ def : Pat<(v4f32 (ftrunc v4f32:$vA)),
           (VRFIZ $vA)>;
 def : Pat<(v4f32 (fnearbyint v4f32:$vA)),
           (VRFIN $vA)>;
+def : Pat<(v4f32 (frint v4f32:$vA)),
+          (VRFIN $vA)>;
+def : Pat<(v4f32 (froundeven v4f32:$vA)),
+          (VRFIN $vA)>;
 
 // Vector selection
 def : Pat<(v16i8 (vselect v16i8:$vA, v16i8:$vB, v16i8:$vC)),
