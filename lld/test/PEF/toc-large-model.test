@@ -1,0 +1,28 @@
+## The large code model reaches a TOC entry with 32 bits (R_TOCU and R_TOCL),
+## so the TOC can be larger than the 64 KiB around r2.
+
+# RUN: rm -rf %t && split-file %s %t
+# RUN: %python %t/gen.py > %t/a.ll
+# RUN: llc -mtriple=powerpc-apple-macos9 -code-model=large -filetype=obj %t/a.ll -o %t/a.o
+# RUN: pef-ld -o %t/a.bin --debug-file %t/a.xcoff --imports %S/Inputs/imports.json %t/a.o
+# RUN: llvm-objdump -d --no-show-raw-insn %t/a.xcoff | FileCheck %s
+
+# CHECK-LABEL: <.main>:
+# CHECK:       addis [[#]], 2, 0
+# CHECK:       addis [[#]], 2, 1
+
+## The small code model has only 16 bits.
+# RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj %t/a.ll -o %t/small.o
+# RUN: not pef-ld -o %t/small.bin --imports %S/Inputs/imports.json %t/small.o 2>&1 | FileCheck %s --check-prefix=SMALL
+# SMALL: error: {{.*}}TOC
+
+#--- gen.py
+n = 20000
+print('target datalayout = "E-m:a-p:32:32-Fi32-i64:64-n32-f64:32:64"')
+print('target triple = "powerpc-apple-macos9"')
+for i in range(n):
+    print(f"@g{i} = global i32 {i}")
+print("define i32 @main() {")
+for i in range(n):
+    print(f"  store volatile i32 1, ptr @g{i}")
+print("  ret i32 0\n}")
