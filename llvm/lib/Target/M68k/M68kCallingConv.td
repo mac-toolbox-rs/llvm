@@ -78,6 +78,10 @@ def CC_M68k_Common : CallingConv<[
 ]>;
 
 def CC_M68k_Fast : CallingConv<[
+  /// A byval argument is a copy on the stack. It comes first: its pointer must
+  /// not get a register below, or the callee would write to the caller's object.
+  CCIfByVal<CCPassByVal<4, 4>>,
+
   /// Promote i1/i8/i16 arguments to i32.
   CCIfType<[i1, i8, i16], CCPromoteToType<i32>>,
 
