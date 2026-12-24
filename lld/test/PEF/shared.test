@@ -1,0 +1,116 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections %t/a.ll -o %t/a.o
+
+## --shared writes a bare PEF container that exports what --export names, and
+## needs no entry point. An import can come from any library of an index.
+# RUN: pef-ld --shared -o %t/a.pef --imports %t/host.json \
+# RUN:   --imports %S/Inputs/imports.json --export f --export v --export=third \
+# RUN:   --export x4 --export x5 %t/a.o
+# RUN: %python %t/dump.py %t/a.pef | FileCheck %s
+
+# CHECK:      main -1
+# CHECK-NEXT: library Host
+# CHECK-NEXT: import host_call
+# CHECK-NEXT: power 1
+# CHECK-NEXT: found f class 2 section 1
+# CHECK-NEXT: found third class 2 section 1
+# CHECK-NEXT: found v class 1 section 1
+# CHECK-NEXT: found x4 class 1 section 1
+# CHECK-NEXT: found x5 class 1 section 1
+# CHECK-NEXT: v is 1234
+
+## What is not exported goes, and with --entry there is a main symbol.
+# RUN: pef-ld --shared -o %t/b.pef --entry third --export v --map %t/b.map \
+# RUN:   --imports %t/host.json %t/a.o
+# RUN: %python %t/dump.py %t/b.pef | FileCheck %s --check-prefix=MAIN
+# RUN: FileCheck %s --check-prefix=MAP < %t/b.map
+# MAIN:     main 1
+# MAIN-NOT: library
+# MAP-NOT:  .f
+
+# RUN: not pef-ld --shared -o %t/c.pef --export nothing --imports %t/host.json \
+# RUN:   %t/a.o 2>&1 | FileCheck %s --check-prefix=UNDEF
+# UNDEF: error: exported symbol nothing is not defined
+
+## A program that plug-ins import from exports the functions of the index, and
+## its fragment has the library's name.
+# RUN: pef-ld -o %t/d.bin --pef %t/d.pef --entry f --plugin-host %t/program.json \
+# RUN:   --name Program --imports %t/host.json %t/a.o
+# RUN: %python %t/dump.py %t/d.pef | FileCheck %s --check-prefix=PROGRAM
+# RUN: %python -c "print(open(r'%t/d.bin','rb').read().count(b'\x08TheHost1'))" \
+# RUN:   | FileCheck %s --check-prefix=NAME
+# PROGRAM:     main 1
+# PROGRAM:     found third class 2 section 1
+# PROGRAM-NOT: found x4
+# NAME: 1
+# RUN: not pef-ld --shared -o %t/e.pef --plugin-host %t/program.json \
+# RUN:   --imports %t/host.json %t/a.o 2>&1 | FileCheck %s --check-prefix=BOTH
+# BOTH: error: --plugin-host is for a program, not for --shared
+
+#--- program.json
+{"TheHost1": {"func": ["third"], "data": ["v"], "weak": false}}
+
+#--- host.json
+{"Host": {"func": ["host_call"], "data": [], "weak": false}}
+
+#--- a.ll
+target datalayout = "E-m:a-p:32:32-Fi32-i64:64-n32-f64:32:64"
+target triple = "powerpc-apple-macos9"
+
+@v = global i32 1234
+@x4 = global i32 4
+@x5 = global i32 5
+
+declare i32 @host_call(i32)
+
+define i32 @f(i32 %x) {
+  %r = call i32 @host_call(i32 %x)
+  ret i32 %r
+}
+
+define i32 @third() {
+  ret i32 3
+}
+
+#--- dump.py
+# Prints the loader section, and looks each exported name up as the Code
+# Fragment Manager does: by its hash word.
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+assert d[:12] == b'Joy!peffpwpc'
+def sect(i):
+    return struct.unpack('>iIIIIIBBBB', d[40 + 28 * i:68 + 28 * i])
+data = d[sect(1)[5]:][:sect(1)[4]]
+l = d[sect(2)[5]:][:sect(2)[4]]
+h = struct.unpack('>iIiIiIIIIIIIII', l[:56])
+print('main', h[0])
+nlib, nimp, strings, hashes, power, nexp = h[6], h[7], h[10], h[11], h[12], h[13]
+def name(o):
+    return l[strings + o:l.index(b'\0', strings + o)].decode()
+for i in range(nlib):
+    print('library', name(struct.unpack_from('>I', l, 56 + 24 * i)[0]))
+for i in range(nimp):
+    print('import', name(struct.unpack_from('>I', l, 56 + 24 * nlib + 4 * i)[0] & 0xffffff))
+print('power', power)
+def word(s):
+    v = 0
+    for c in s.encode():
+        v = ((v << 1) - (v >> 16)) ^ c
+        v = (v + 2**31) % 2**32 - 2**31
+    return len(s) << 16 | (v ^ v >> 16) & 0xffff
+keys = hashes + (4 << power)
+syms = keys + 4 * nexp
+def find(s):
+    w = word(s)
+    e, = struct.unpack_from('>I', l, hashes + 4 * ((w ^ w >> power) & ((1 << power) - 1)))
+    for i in range(e & 0x3ffff, (e & 0x3ffff) + (e >> 18)):
+        c, value, section = struct.unpack_from('>IIh', l, syms + 10 * i)
+        if struct.unpack_from('>I', l, keys + 4 * i)[0] == w and \
+           l[strings + (c & 0xffffff):][:len(s)] == s.encode():
+            return c >> 24, value, section
+for s in ['f', 'third', 'v', 'x4', 'x5']:
+    r = find(s)
+    if r:
+        print('found', s, 'class', r[0], 'section', r[2])
+if find('v'):
+    print('v is', struct.unpack_from('>I', data, find('v')[1])[0])
