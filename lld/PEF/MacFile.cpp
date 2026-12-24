@@ -38,7 +38,8 @@ std::string fourCC(StringRef s) {
   return r;
 }
 
-std::vector<uint8_t> makeCfrg(StringRef name, uint32_t stack) {
+std::vector<uint8_t> makeCfrg(StringRef name, uint32_t stack,
+                              uint32_t length) {
   name = name.substr(0, 255);
   std::vector<uint8_t> v;
   // The header: reserved words, version 1, more reserved words, one member.
@@ -64,7 +65,7 @@ std::vector<uint8_t> makeCfrg(StringRef name, uint32_t stack) {
   v.push_back(1); // an application
   v.push_back(1); // in the data fork
   put32(v, 0);    // offset
-  put32(v, 0);    // length: to the end of the fork
+  put32(v, length); // 0: to the end of the fork
   put32(v, 0);
   put16(v, 0);
   put16(v, 0);

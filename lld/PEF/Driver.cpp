@@ -204,6 +204,14 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
     } else if (auto v = value("--stack")) {
       if (StringRef(*v).getAsInteger(10, c.stack))
         error("bad stack size in " + a);
+    } else if (auto v = value("--segment-size")) {
+      uint32_t kb;
+      if (StringRef(*v).getAsInteger(10, kb) || kb < 16 || kb > 8192)
+        error("--segment-size " + *v + ": give 16 to 8192 KiB");
+      else
+        c.segmentSize = kb * 1024;
+    } else if (auto v = value("--resident")) {
+      c.residentGlobs.push_back(*v);
     } else if (a == "--shared") {
       c.shared = true;
     } else if (auto v = value("--plugin-host")) {
@@ -241,6 +249,14 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
     c.entry.clear();
   if (c.shared && !c.pluginHost.empty()) {
     error("--plugin-host is for a program, not for --shared");
+    return false;
+  }
+  if (c.segmentSize && c.shared) {
+    error("--segment-size is for a program, not for --shared");
+    return false;
+  }
+  if (c.segmentSize && !c.debugFile.empty()) {
+    error("--segment-size does not work with --debug-file yet");
     return false;
   }
   xcoff::ctx.keepDebug = !c.debugFile.empty();
@@ -692,6 +708,9 @@ void LinkerDriver::markLive() {
     mark(symtabFind(ctx.arg.entry)->csect);
   for (const std::string &name : ctx.arg.exportNames)
     mark(symtabFind(name)->csect);
+  if (ctx.arg.segmentSize)
+    for (StringRef name : {segmentFaultName, segmentConfigName})
+      mark(symtabFind(name)->csect);
 
   while (!work.empty()) {
     InputCsect *c = work.back();
@@ -753,6 +772,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
     wanted.insert(CachedHashStringRef(saver().save(c.entry)));
   for (const std::string &name : c.exportNames)
     wanted.insert(CachedHashStringRef(saver().save(name)));
+  if (c.segmentSize) {
+    wanted.insert(CachedHashStringRef(segmentFaultName));
+    wanted.insert(CachedHashStringRef(segmentConfigName));
+  }
   selectMembers();
   if (errorCount())
     return;
@@ -776,6 +799,12 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
     if (!s || s->kind != Symbol::Defined)
       error("exported symbol " + name + " is not defined");
   }
+  if (c.segmentSize)
+    for (StringRef name : {segmentFaultName, segmentConfigName}) {
+      Symbol *s = symtabFind(name);
+      if (!s || s->kind != Symbol::Defined)
+        error("--segment-size needs the C library's " + name);
+    }
   if (errorCount())
     return;
 

@@ -32,8 +32,10 @@ std::string fourCC(llvm::StringRef s);
 
 // A 'cfrg' resource that says the data fork is one PowerPC fragment, the
 // application called name. stack is the size of its stack in bytes, or 0 for
-// the system's default.
-std::vector<uint8_t> makeCfrg(llvm::StringRef name, uint32_t stack);
+// the system's default. length is the fragment's size when the data fork holds
+// more after it (segments), or 0: to the end of the fork.
+std::vector<uint8_t> makeCfrg(llvm::StringRef name, uint32_t stack,
+                              uint32_t length = 0);
 
 // A 'SIZE' resource: the usual flags and a memory partition of kb KiB
 // (preferred) and minKB KiB (minimum).

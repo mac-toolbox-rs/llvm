@@ -63,6 +63,8 @@ struct Config {
   MemoryOptions memory;              // the C library's memory plan
   uint32_t stack = 0;                // the main thread's stack, 0: the default
   bool stackPaint = false;
+  uint32_t segmentSize = 0;              // --segment-size in bytes, 0: none
+  std::vector<std::string> residentGlobs; // --resident
   bool backgroundOnly = false;
   bool carbon = false;
   bool gc = true;
@@ -73,6 +75,11 @@ struct Config {
 // the least, as the C library's start-up has them.
 constexpr uint32_t minStack = 16 * 1024;
 constexpr uint32_t minHeap = 32 * 1024;
+
+// The C library's side of segments (its segment.c): the routine that a stub
+// jumps to, and the structure through which it finds the segments.
+constexpr llvm::StringLiteral segmentFaultName = "__mac_segment_fault";
+constexpr llvm::StringLiteral segmentConfigName = "__mac_segment_config";
 
 struct Ctx {
   Config arg;
