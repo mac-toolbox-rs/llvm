@@ -116,6 +116,7 @@ struct Config {
   bool backgroundOnly = false;
   uint32_t segmentKB = 0;            // --segment-size, 0: one image
   uint32_t segmentCacheKB = 0;       // --segment-cache, 0: what memory allows
+  bool segmentTrace = false;         // --segment-trace: all calls by entries
   std::string segmentOrder;          // --segment-order: a file of names
   std::vector<std::string> resident; // --resident: glob patterns of names
   bool gc = true;
@@ -619,6 +620,8 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
       if (StringRef(*v).getAsInteger(10, c.segmentCacheKB) ||
           c.segmentCacheKB > 0x3fffff)
         error("bad segment cache size in " + a);
+    } else if (a == "--segment-trace") {
+      c.segmentTrace = true;
     } else if (auto v = value("--segment-order")) {
       c.segmentOrder = *v;
     } else if (auto v = value("--resident")) {
@@ -951,7 +954,11 @@ LinkerDriver::Ref LinkerDriver::refInto(Section *from, const Reloc &r,
       // A call or jump: jsr or jmp with an absolute address. The address of
       // a function is its entry everywhere, so that it stays good.
       uint16_t op = r.off >= 2 ? read16be(&from->data[r.off - 2]) : 0;
-      if (op == 0x4eb9 || op == 0x4ef9 || !isFunction(to, off))
+      // --segment-trace: calls of other functions use the entry too, so that
+      // the runtime sees each function's first call.
+      bool call = op == 0x4eb9 || op == 0x4ef9;
+      if (!isFunction(to, off) ||
+          (call && (from == to || !ctx.arg.segmentTrace)))
         return Ref::Self;
     }
     return Ref::Entry;
@@ -1381,9 +1388,9 @@ bool LinkerDriver::finishSegments() {
     dataFork.resize(alignUp(dataFork.size(), 4));
     uint32_t kept =
         g.code.size() + 4 * g.entries.size() + 8 * g.patches.size();
-    // A function larger than a segment is alone in one, and gets a block of
-    // its own size.
-    if (alignDown(g.code.size(), 4) <= ctx.arg.segmentKB * 1024)
+    // The size of a block is that of the largest segment, but for the few with
+    // a large function or many patches, which get blocks of their own size.
+    if (kept <= ctx.arg.segmentKB * (1024 + 1024 / 16))
       largest = std::max(largest, kept);
 
     uint32_t rec = segmentTable + segmentRecord * i;
@@ -1983,7 +1990,8 @@ void LinkerDriver::writeOutput() {
       for (size_t i = 0; i < segments.size(); ++i)
         for (Section *s : segments[i].sections)
           os << "seg" << i << format(" %x %x ", s->addr, (uint32_t)s->size)
-             << (names[s].empty() ? s->name : names[s]) << '\n';
+             << (names[s].empty() ? s->name : names[s]) << ' '
+             << sys::path::filename(s->obj->path) << '\n';
     }
   }
   if (c.verbose)
