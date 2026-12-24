@@ -420,7 +420,9 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
     s->name = *nameOr;
     s->size = h.sh_size;
     s->align = std::max<uint32_t>(h.sh_addralign, 1);
-    s->retain = h.sh_flags & SHF_GNU_RETAIN;
+    // Resource records are for the tool that runs the linker, which puts them
+    // in the resource fork. Rust marks them so that they stay in the object.
+    s->retain = (h.sh_flags & SHF_GNU_RETAIN) && s->name != ".mac_rsrc";
     if (h.sh_flags & SHF_EXECINSTR)
       s->kind = Kind::Text;
     else if (h.sh_type == SHT_NOBITS)

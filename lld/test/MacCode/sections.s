@@ -13,9 +13,10 @@
 | NOBITS:      0000000 00 00 00 01 4e 75 4e 75 00 00 00 00 00 00 00 00
 | NOBITS-NEXT: 0000016 00 00 00 00 00 00 00 04 00 00 00 01 00 00 00 10
 
-|| SHF_GNU_RETAIN keeps a section that nothing refers to.
+|| SHF_GNU_RETAIN keeps a section that nothing refers to, but not the resource
+|| records: the tool that runs the linker puts those in the resource fork.
 | RUN: code-ld --code retain.code --map retain.map retain.o
-| RUN: FileCheck %s --check-prefix=RETAIN --implicit-check-not=dropped < retain.map
+| RUN: FileCheck %s --check-prefix=RETAIN --implicit-check-not=dropped --implicit-check-not=record < retain.map
 | RETAIN: kept
 
 || An object whose .eh_frame has only the terminator, as crtend.o, does not end
@@ -67,6 +68,10 @@ kept:
 	.section .rodata.dropped,"a",@progbits
 	.globl dropped
 dropped:
+	.long 1
+	.section .mac_rsrc,"aR",@progbits
+	.globl record
+record:
 	.long 1
 #--- eh1.s
 	.section .text.__start,"ax",@progbits
