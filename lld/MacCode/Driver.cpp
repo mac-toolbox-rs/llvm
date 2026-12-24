@@ -38,6 +38,16 @@
 // (__mac_memory_config), which the linker resolves with --pool, --threads
 // and the other options of ../PEF/MemoryPlan.h.
 //
+// --segment-size KB cuts the code into segments that are loaded when they are
+// first called and freed when memory runs out (the Mac SDK's segment68.c).
+// The image keeps the C library (every -l library), the constants, the data
+// and a jump table; each segment is code of its own in the data fork, with
+// its relocations. A jump table entry has 8 bytes: "jsr __mac_segment_fault"
+// and the segment's number, or "jmp function" while the segment is loaded.
+// The entry is also the address of the function, so function pointers stay
+// good when a segment goes. This is the Segment Loader's design without its
+// limits: no 32 KB offsets from A5, and no 16 MB of resources.
+//
 // The Mac file holds no symbols and no debug information. --debug-file
 // writes them to a file of their own, for a debugger on another machine: an
 // ELF file with the image, a symbol for every name, and the objects' DWARF
@@ -67,6 +77,7 @@
 #include "llvm/Support/FileOutputBuffer.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/GlobPattern.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
 #include "llvm/Support/StringSaver.h"
@@ -103,6 +114,10 @@ struct Config {
   uint32_t stack = 0;                // the stack, 0: the C library's default
   bool stackPaint = false;
   bool backgroundOnly = false;
+  uint32_t segmentKB = 0;            // --segment-size, 0: one image
+  uint32_t segmentCacheKB = 0;       // --segment-cache, 0: what memory allows
+  std::string segmentOrder;          // --segment-order: a file of names
+  std::vector<std::string> resident; // --resident: glob patterns of names
   bool gc = true;
   bool verbose = false;
 };
@@ -145,6 +160,8 @@ struct Section {
   bool placed = false;
   bool live = false;
   bool removed = false; // a duplicate COMDAT group, or nothing reaches it
+  int segment = -1;     // its segment (addr is then an offset in it)
+  uint32_t index = 0;   // in its object
 };
 
 struct Sym {
@@ -153,6 +170,7 @@ struct Sym {
   uint32_t size;
   uint8_t bind;
   uint16_t shndx;
+  uint8_t type;
   bool global() const { return bind != STB_LOCAL && !name.empty(); }
 };
 
@@ -165,6 +183,7 @@ struct DebugSection {
 
 struct Obj {
   std::string path;
+  bool library = false; // from a -l library
   std::vector<DebugSection> debug;
   std::vector<int> debugByIndex; // by section index; -1: not a DWARF section
   std::vector<Section *> byIndex; // by section index; null: not loaded
@@ -202,6 +221,7 @@ struct Member {
   MemoryBufferRef mb;
   Obj *obj = nullptr;
   bool linked = false;
+  bool library = false;
 };
 
 struct Ctx {
@@ -385,6 +405,7 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
         return fail(dOr.takeError());
       s->data = *dOr;
     }
+    s->index = i;
     o->byIndex[i] = s;
     o->sections.push_back(s);
   }
@@ -405,7 +426,7 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
         name = *nOr;
       }
       o->symbols.push_back({name, sym.st_value, sym.st_size, sym.getBinding(),
-                            sym.st_shndx});
+                            sym.st_shndx, sym.getType()});
     }
   }
 
@@ -440,6 +461,9 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
   return o;
 }
 
+constexpr StringLiteral segmentFault = "__mac_segment_fault";
+constexpr StringLiteral segmentConfig = "__mac_segment_config";
+
 class LinkerDriver {
 public:
   void linkerMain(ArrayRef<const char *> args);
@@ -454,8 +478,16 @@ private:
   bool makeSymbolTable();
   Section *target(const Obj &o, uint32_t symIdx);
   void collectGarbage();
+  bool makeSegments();
   bool layout();
   bool applyRelocs();
+  bool segmentReloc(const Obj &o, Section *s, const Reloc &r, Section *t,
+                    uint32_t off);
+  bool finishSegments();
+  enum class Ref { Self, Entry, Patch };
+  Ref refInto(Section *from, const Reloc &r, Section *to, uint32_t off);
+  bool isFunction(Section *s, uint32_t off);
+  std::pair<Section *, uint32_t> pointee(const Obj &o, const Reloc &r);
   bool setStack();
   bool setMemoryPlan();
   bool checkMemory();
@@ -468,6 +500,25 @@ private:
   std::vector<Section *> placed;
   std::vector<uint8_t> image;
   std::vector<uint32_t> fixups;
+  bool inLibrary = false; // addFile reads a -l library
+
+  // --segment-size
+  struct Segment {
+    std::vector<Section *> sections;
+    std::vector<uint8_t> code;
+    std::vector<uint32_t> entries; // offsets of the functions with an entry
+    uint32_t firstEntry = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> patches; // image, code
+    std::vector<uint32_t> self, outer;                  // relocations
+  };
+  static constexpr uint32_t segmentRecord = 24; // segment68.c's struct
+  std::vector<Segment> segments;
+  // Segment and offset, to the number of the entry in the jump table.
+  std::map<std::pair<uint32_t, uint32_t>, uint32_t> entries;
+  DenseMap<Obj *, DenseSet<std::pair<uint32_t, uint32_t>>> functionStarts;
+  StringMap<Section *> localFunctions;
+  uint32_t jumpTable = 0, segmentTable = 0;
+  std::vector<uint8_t> dataFork;
   // Where the text, the read-only data, the data and the bss start in the
   // image, and where the bss ends.
   uint64_t kindStart[5] = {};
@@ -561,6 +612,17 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
     } else if (auto v = value("--stack")) {
       if (StringRef(*v).getAsInteger(10, c.stack))
         error("bad stack size in " + a);
+    } else if (auto v = value("--segment-size")) {
+      if (StringRef(*v).getAsInteger(10, c.segmentKB) || c.segmentKB > 16384)
+        error("bad segment size in " + a);
+    } else if (auto v = value("--segment-cache")) {
+      if (StringRef(*v).getAsInteger(10, c.segmentCacheKB) ||
+          c.segmentCacheKB > 0x3fffff)
+        error("bad segment cache size in " + a);
+    } else if (auto v = value("--segment-order")) {
+      c.segmentOrder = *v;
+    } else if (auto v = value("--resident")) {
+      c.resident.push_back(*v);
     } else if (memoryOption()) {
     } else if (a.starts_with("--")) {
       warn("ignoring unknown option " + a);
@@ -580,6 +642,12 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
     return false;
   if (c.outputFile.empty() && c.codeFile.empty()) {
     error("no output file: give -o or --code");
+    return false;
+  }
+  if (c.segmentKB && (!c.codeResource.empty() || !c.codeFile.empty() ||
+                      !c.debugFile.empty())) {
+    error("--segment-size does not go with --code-resource, --code or "
+          "--debug-file");
     return false;
   }
   if (inputs.empty()) {
@@ -624,7 +692,7 @@ void LinkerDriver::addFile(StringRef path) {
     // the linker.
     if (isELF32BE(member->getBuffer()))
       pool.push_back({(path + "(" + member->getBufferIdentifier() + ")").str(),
-                      *member});
+                      *member, nullptr, false, inLibrary});
   }
   if (err)
     error(path + ": " + toString(std::move(err)));
@@ -636,7 +704,9 @@ void LinkerDriver::addLibrary(StringRef name) {
     SmallString<128> p(dir);
     sys::path::append(p, "lib" + name + ".a");
     if (sys::fs::exists(p)) {
+      inLibrary = true;
       addFile(p);
+      inLibrary = false;
       return;
     }
   }
@@ -667,6 +737,7 @@ void LinkerDriver::selectMembers() {
         continue;
       if (ctx.arg.verbose)
         message("linking " + m.label);
+      m.obj->library = m.library;
       addObject(m.obj);
       m.linked = true;
       changed = true;
@@ -756,6 +827,10 @@ void LinkerDriver::collectGarbage() {
         mark(s);
   if (Def *d = ctx.def("__start"))
     mark(d->sec);
+  if (ctx.arg.segmentKB)
+    for (StringRef name : {segmentFault, segmentConfig})
+      if (Def *d = ctx.def(name))
+        mark(d->sec);
 
   for (;;) {
     while (!work.empty()) {
@@ -834,6 +909,180 @@ void LinkerDriver::collectGarbage() {
   }
 }
 
+// Whether an offset in a code section is the start of a function.
+bool LinkerDriver::isFunction(Section *s, uint32_t off) {
+  if (off == 0)
+    return true;
+  auto [it, isNew] = functionStarts.try_emplace(s->obj);
+  if (isNew)
+    for (const Sym &sym : s->obj->symbols)
+      if (sym.type == STT_FUNC)
+        it->second.insert({sym.shndx, sym.value});
+  return it->second.count({s->index, off});
+}
+
+// Where a relocation of an object points: the section and the offset in it.
+// (A common, absolute or undefined symbol has no section.)
+std::pair<Section *, uint32_t> LinkerDriver::pointee(const Obj &o,
+                                                     const Reloc &r) {
+  if (r.type == R_68K_NONE || r.sym >= o.symbols.size())
+    return {nullptr, 0};
+  const Sym &sym = o.symbols[r.sym];
+  if (sym.global()) {
+    Def *d = ctx.def(sym.name);
+    if (!d || !d->sec)
+      return {nullptr, 0};
+    return {d->sec, d->sym->value + r.addend};
+  }
+  return {sym.shndx < SHN_LORESERVE ? o.section(sym.shndx) : nullptr,
+          sym.value + r.addend};
+}
+
+// How a reference into a segment is made.
+//  Self: within the segment, relocated with it.
+//  Entry: through the jump table.
+//  Patch: the runtime writes the address into the image when it loads the
+//         segment. This is for the jump tables of switch statements, which
+//         only their own function reads.
+LinkerDriver::Ref LinkerDriver::refInto(Section *from, const Reloc &r,
+                                        Section *to, uint32_t off) {
+  if (from->kind == Kind::Text) {
+    if (from->segment == to->segment) {
+      // A call or jump: jsr or jmp with an absolute address. The address of
+      // a function is its entry everywhere, so that it stays good.
+      uint16_t op = r.off >= 2 ? read16be(&from->data[r.off - 2]) : 0;
+      if (op == 0x4eb9 || op == 0x4ef9 || !isFunction(to, off))
+        return Ref::Self;
+    }
+    return Ref::Entry;
+  }
+  return isFunction(to, off) ? Ref::Entry : Ref::Patch;
+}
+
+// Put the program's code into segments. Resident are the libraries given
+// with -l, the code with frame descriptions (the unwinder needs it in one
+// place), what --resident names, and what is reached with a PC-relative
+// reference.
+bool LinkerDriver::makeSegments() {
+  const Config &c = ctx.arg;
+  if (!c.segmentKB)
+    return true;
+  for (StringRef name : {segmentFault, segmentConfig})
+    if (Def *d = ctx.def(name); !d || !d->sec) {
+      error("--segment-size needs the C library (its " + name + ")");
+      return false;
+    }
+  std::vector<GlobPattern> globs;
+  for (const std::string &g : c.resident) {
+    Expected<GlobPattern> p = GlobPattern::create(g);
+    if (!p) {
+      error("--resident " + g + ": " + toString(p.takeError()));
+      return false;
+    }
+    globs.push_back(std::move(*p));
+  }
+  DenseSet<Section *> keep;
+  if (Def *d = ctx.def("__start"))
+    keep.insert(d->sec);
+  for (Obj *o : ctx.objs)
+    for (Section *s : o->sections) {
+      if (s->removed)
+        continue;
+      for (const EhRecord &rec : s->fdes)
+        if (rec.live && rec.cie >= 0 && !rec.relocs.empty())
+          keep.insert(target(*o, rec.relocs[0].sym));
+      for (const Reloc &r : s->relocs)
+        if (r.type != R_68K_32 && r.type != R_68K_NONE)
+          if (Section *t = pointee(*o, r).first; t && t != s) {
+            keep.insert(t);
+            keep.insert(s);
+          }
+    }
+  if (!globs.empty())
+    for (const Def &d : ctx.defs)
+      if (d.sec && llvm::any_of(globs, [&](GlobPattern &g) {
+            return g.match(d.name);
+          }))
+        keep.insert(d.sec);
+
+  std::vector<Section *> order;
+  DenseSet<Section *> taken;
+  auto add = [&](Section *s) {
+    if (s && !s->removed && s->live && s->kind == Kind::Text &&
+        !s->obj->library && !keep.count(s) && taken.insert(s).second)
+      order.push_back(s);
+  };
+  if (!c.segmentOrder.empty()) {
+    std::optional<MemoryBufferRef> mb = readFile(c.segmentOrder);
+    if (!mb)
+      return false;
+    SmallVector<StringRef, 0> names;
+    mb->getBuffer().split(names, '\n', -1, false);
+    for (StringRef n : names) {
+      if (Def *d = ctx.def(n.trim())) {
+        add(d->sec);
+        continue;
+      }
+      // A local name: "file.o:name" as the map file has it.
+      auto it = localFunctions.find(n.trim());
+      if (localFunctions.empty()) {
+        for (Obj *o : ctx.objs)
+          for (const Sym &sym : o->symbols)
+            if (!sym.global() && sym.type == STT_FUNC &&
+                sym.shndx < SHN_LORESERVE)
+              localFunctions.try_emplace(sym.name, o->section(sym.shndx));
+        it = localFunctions.find(n.trim());
+      }
+      if (it != localFunctions.end())
+        add(it->second);
+    }
+  }
+  for (Obj *o : ctx.objs)
+    for (Section *s : o->sections)
+      add(s);
+
+  uint32_t limit = c.segmentKB * 1024;
+  for (Section *s : order) {
+    uint32_t align = std::max<uint32_t>(s->align, 4);
+    if (segments.empty() ||
+        alignUp(segments.back().code.size(), align) + s->size > limit)
+      segments.emplace_back();
+    Segment &g = segments.back();
+    s->addr = alignUp(g.code.size(), align);
+    s->segment = segments.size() - 1;
+    s->placed = true;
+    g.code.resize(s->addr);
+    g.code.insert(g.code.end(), s->data.begin(), s->data.end());
+    g.sections.push_back(s);
+  }
+  if (segments.size() > 0xffff) {
+    error("more than 65535 segments: give a larger --segment-size");
+    return false;
+  }
+
+  // The jump table: an entry for each function that is called from outside
+  // its segment or whose address is taken.
+  for (Obj *o : ctx.objs)
+    for (Section *s : o->sections) {
+      if (s->removed)
+        continue;
+      for (const Reloc &r : s->relocs) {
+        auto [t, off] = pointee(*o, r);
+        if (t && t->segment >= 0 && refInto(s, r, t, off) == Ref::Entry)
+          entries.insert({{(uint32_t)t->segment, t->addr + off}, 0});
+      }
+    }
+  uint32_t n = 0;
+  for (auto &[key, index] : entries) {
+    Segment &g = segments[key.first];
+    if (g.entries.empty())
+      g.firstEntry = n;
+    g.entries.push_back(key.second);
+    index = n++;
+  }
+  return true;
+}
+
 // Which constructor or destructor table a section is part of: 0 none,
 // 1 .preinit_array, 2 .init_array, 3 .fini_array. A name that only begins
 // with the table's (picolibc's .fini_array_onexit) is part of it too.
@@ -882,7 +1131,7 @@ bool LinkerDriver::layout() {
   auto each = [&](function_ref<void(Section *)> fn) {
     for (Obj *o : ctx.objs)
       for (Section *s : o->sections)
-        if (!s->removed)
+        if (!s->removed && s->segment < 0)
           fn(s);
   };
 
@@ -921,8 +1170,13 @@ bool LinkerDriver::layout() {
       ehEnd = pos;
       pos += 4;
     }
-    if (kind == Kind::Data)
+    if (kind == Kind::Data) {
       pos = alignUp(pos, 4);
+      jumpTable = pos;
+      pos += 8 * entries.size();
+      segmentTable = pos;
+      pos += segmentRecord * segments.size();
+    }
   }
 
   ctx.setValue("__eh_frame_start", true, ehStart);
@@ -943,8 +1197,15 @@ bool LinkerDriver::layout() {
       error("duplicate symbol: " + d.name + "\n>>> defined by the linker");
       return false;
     }
-    if (!d.sec)
+    if (!d.sec) {
       ctx.setValue(d.name, false, d.sym->value);
+    } else if (d.sec->segment >= 0) {
+      // Its entry in the jump table, when it has one.
+      auto it = entries.find(
+          {(uint32_t)d.sec->segment, d.sec->addr + d.sym->value});
+      if (it != entries.end())
+        ctx.setValue(d.name, true, jumpTable + 8 * it->second);
+    }
     else if (d.sec->placed)
       ctx.setValue(d.name, true, (uint64_t)d.sec->addr + d.sym->value);
   }
@@ -983,6 +1244,171 @@ bool LinkerDriver::layout() {
   return true;
 }
 
+// Apply a relocation that is in a segment or points into one.
+bool LinkerDriver::segmentReloc(const Obj &o, Section *s, const Reloc &r,
+                                Section *t, uint32_t off) {
+  auto bad = [&](const Twine &what) {
+    error(o.path + ": " + s->name + "+0x" + utohexstr(r.off, true) + ": " +
+          what);
+    return false;
+  };
+  bool inSegment = s->segment >= 0;
+  std::vector<uint8_t> &out = inSegment ? segments[s->segment].code : image;
+  uint32_t at = s->addr + r.off;
+  if (r.off + 4 > s->size && r.type == R_68K_32)
+    return bad("relocation outside the section's contents");
+  if (r.type != R_68K_32) {
+    // Only within one section: makeSegments keeps the others resident.
+    int64_t d = (int64_t)off - r.off;
+    if (t != s)
+      return bad("PC-relative reference out of a segment");
+    if (r.type == R_68K_PC32 || r.type == R_68K_PLT32)
+      write32be(&out[at], d);
+    else if ((r.type == R_68K_PC16 || r.type == R_68K_PLT16) && isInt<16>(d))
+      write16be(&out[at], d);
+    else if ((r.type == R_68K_PC8 || r.type == R_68K_PLT8) && isInt<8>(d))
+      out[at] = d;
+    else
+      return bad("the reference does not fit, or has an unknown type");
+    return true;
+  }
+  if (at & 1 && inSegment)
+    return bad("a pointer at an odd address in a segment");
+  if (t && t->segment >= 0) {
+    switch (refInto(s, r, t, off)) {
+    case Ref::Self:
+      write32be(&out[at], t->addr + off);
+      segments[s->segment].self.push_back(at);
+      return true;
+    case Ref::Patch:
+      segments[t->segment].patches.push_back({at, t->addr + off});
+      return true;
+    case Ref::Entry: {
+      auto it = entries.find({(uint32_t)t->segment, t->addr + off});
+      if (it == entries.end())
+        return bad("no jump table entry");
+      write32be(&out[at], jumpTable + 8 * it->second);
+      break;
+    }
+    }
+  } else if (t) {
+    if (!t->placed)
+      return bad("reference to a removed section");
+    write32be(&out[at], t->addr + off);
+  } else {
+    const Sym &sym = o.symbols[r.sym];
+    Value *v = sym.global() ? ctx.value(sym.name) : nullptr;
+    if (sym.global() && !v && sym.bind != STB_WEAK) {
+      error("undefined symbol: " + sym.name + "\n>>> referenced by " + o.path);
+      return false;
+    }
+    write32be(&out[at], (v ? v->value : sym.global() ? 0 : sym.value) +
+                            r.addend);
+    if (!v || !v->rel)
+      return true;
+  }
+  if (inSegment)
+    segments[s->segment].outer.push_back(at);
+  else
+    fixups.push_back(at);
+  return true;
+}
+
+// Write the jump table, the table of segments and the data fork. A segment
+// in the data fork is
+//
+//   4 bytes  'SEG8'
+//   5 longs  the size of the code; the number of entries and of patches; the
+//            bytes of the two lists of relocations
+//   code     (a multiple of 4 bytes)
+//   entries  a long each: the function's offset in the code
+//   patches  two longs each: an offset in the image, and one in the code
+//   lists    the pointers to add the segment's address to, then those to add
+//            the image's address to: a byte with the distance from the last
+//            one in words, or 255 and the distance in three bytes
+bool LinkerDriver::finishSegments() {
+  Value *config = ctx.value(segmentConfig), *fault = ctx.value(segmentFault);
+  if (!config || read32be(&image[config->value]) != 0x53454738) {
+    error(segmentConfig + " does not start with its magic number");
+    return false;
+  }
+  auto pointer = [&](uint32_t at, uint32_t to) {
+    write32be(&image[at], to);
+    fixups.push_back(at);
+  };
+  auto list = [](std::vector<uint32_t> &v) {
+    llvm::sort(v);
+    std::vector<uint8_t> out;
+    uint32_t last = 0;
+    for (uint32_t at : v) {
+      uint32_t d = (at - last) / 2;
+      last = at;
+      if (d < 255) {
+        out.push_back(d);
+      } else {
+        out.insert(out.end(), {255, uint8_t(d >> 16), uint8_t(d >> 8),
+                               uint8_t(d)});
+      }
+    }
+    return out;
+  };
+  uint32_t largest = 0;
+  for (size_t i = 0; i < segments.size(); ++i) {
+    Segment &g = segments[i];
+    g.code.resize(alignUp(g.code.size(), 4));
+    std::vector<uint8_t> self = list(g.self), outer = list(g.outer);
+    auto put = [&](uint32_t v) {
+      dataFork.resize(dataFork.size() + 4);
+      write32be(&dataFork[dataFork.size() - 4], v);
+    };
+    uint32_t start = dataFork.size();
+    put(0x53454738); // 'SEG8'
+    put(g.code.size());
+    put(g.entries.size());
+    put(g.patches.size());
+    put(self.size());
+    put(outer.size());
+    dataFork.insert(dataFork.end(), g.code.begin(), g.code.end());
+    for (uint32_t off : g.entries)
+      put(off);
+    for (auto [at, off] : g.patches) {
+      put(at);
+      put(off);
+    }
+    dataFork.insert(dataFork.end(), self.begin(), self.end());
+    dataFork.insert(dataFork.end(), outer.begin(), outer.end());
+    uint32_t size = dataFork.size() - start;
+    dataFork.resize(alignUp(dataFork.size(), 4));
+    uint32_t kept =
+        g.code.size() + 4 * g.entries.size() + 8 * g.patches.size();
+    // A function larger than a segment is alone in one, and gets a block of
+    // its own size.
+    if (alignDown(g.code.size(), 4) <= ctx.arg.segmentKB * 1024)
+      largest = std::max(largest, kept);
+
+    uint32_t rec = segmentTable + segmentRecord * i;
+    write32be(&image[rec], start);
+    write32be(&image[rec + 4], size);
+    write32be(&image[rec + 8], kept);
+    pointer(rec + 12, jumpTable + 8 * g.firstEntry);
+    for (size_t k = 0; k < g.entries.size(); ++k) {
+      uint32_t e = jumpTable + 8 * (g.firstEntry + k);
+      write16be(&image[e], 0x4eb9);
+      pointer(e + 2, fault->value);
+      write16be(&image[e + 6], i);
+    }
+  }
+  uint32_t at = config->value;
+  write32be(&image[at + 4], segments.size());
+  pointer(at + 8, segmentTable);
+  write32be(&image[at + 12], largest + 24); // with its header
+  write32be(&image[at + 16], ctx.arg.segmentCacheKB * 1024);
+  if (ctx.arg.verbose)
+    message(Twine(segments.size()) + " segments, " + Twine(dataFork.size()) +
+            " bytes; " + Twine(entries.size()) + " entries");
+  return true;
+}
+
 bool LinkerDriver::applyRelocs() {
   for (Obj *o : ctx.objs) {
     for (Section *s : o->sections) {
@@ -991,6 +1417,14 @@ bool LinkerDriver::applyRelocs() {
       for (const Reloc &r : s->relocs) {
         if (r.type == R_68K_NONE)
           continue;
+        if (!segments.empty()) {
+          auto [t, off] = pointee(*o, r);
+          if (s->segment >= 0 || (t && t->segment >= 0)) {
+            if (!segmentReloc(*o, s, r, t, off))
+              return false;
+            continue;
+          }
+        }
         auto where = [&]() -> std::string {
           return (o->path + ": " + s->name + "+0x" + utohexstr(r.off, true))
               .str();
@@ -1098,6 +1532,9 @@ bool LinkerDriver::applyRelocs() {
       }
     }
   }
+
+  if (!segments.empty() && !finishSegments())
+    return false;
 
   Value *start = ctx.value("__start");
   if (!start || start->value != 0) {
@@ -1506,7 +1943,7 @@ void LinkerDriver::writeOutput() {
       name = sys::path::stem(c.outputFile).str();
     writeFile(c.outputFile,
               pef::makeMacBinary(name, pef::fourCC(c.type),
-                                 pef::fourCC(c.creator), {},
+                                 pef::fourCC(c.creator), dataFork,
                                  pef::makeResourceFork(resources)));
   }
   if (!c.debugFile.empty()) {
@@ -1531,6 +1968,23 @@ void LinkerDriver::writeOutput() {
     for (const Value *v : sorted)
       os << format("%08llx ", (unsigned long long)v->value)
          << (v->rel ? 'r' : 'a') << ' ' << v->name << '\n';
+    // The code in the segments, for the SDK's segment-order.py: the segment,
+    // the offset and size in it, and the function.
+    if (!segments.empty()) {
+      DenseMap<Section *, StringRef> names;
+      for (Obj *o : ctx.objs)
+        for (const Sym &sym : o->symbols)
+          if (sym.type == STT_FUNC && sym.shndx < SHN_LORESERVE)
+            if (Section *s = o->section(sym.shndx); s && s->segment >= 0) {
+              StringRef &n = names[s];
+              if (n.empty() || (sym.value == 0 && sym.global()))
+                n = sym.name;
+            }
+      for (size_t i = 0; i < segments.size(); ++i)
+        for (Section *s : segments[i].sections)
+          os << "seg" << i << format(" %x %x ", s->addr, (uint32_t)s->size)
+             << (names[s].empty() ? s->name : names[s]) << '\n';
+    }
   }
   if (c.verbose)
     message(Twine(code.size()) + " bytes in " + what);
@@ -1548,6 +2002,9 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
   }
   if (errorCount())
     return;
+  if (ctx.arg.segmentKB)
+    for (StringRef name : {segmentFault, segmentConfig})
+      wanted.insert(CachedHashStringRef(name));
   selectMembers();
   if (errorCount())
     return;
@@ -1555,7 +2012,7 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
   if (!makeSymbolTable())
     return;
   collectGarbage();
-  if (layout() && applyRelocs() && setStack() && setMemoryPlan() &&
+  if (makeSegments() && layout() && applyRelocs() && setStack() && setMemoryPlan() &&
       checkMemory())
     writeOutput();
 }
