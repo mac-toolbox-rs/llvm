@@ -48,6 +48,10 @@ struct Config {
   std::string mapFile; // write where each csect went here
   std::string debugFile; // write the symbols and the DWARF here, as XCOFF
   std::string entry = "main";
+  bool shared = false;                  // --shared: a library or plug-in
+  std::vector<std::string> exportNames; // --export
+  std::string pluginHost;               // --plugin-host: an import index
+  std::string fragmentName;             // the library that the program is
   std::string name;
   std::string creator = "????";
   std::string type = "APPL";

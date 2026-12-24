@@ -644,6 +644,14 @@ std::vector<uint16_t> Writer::relocInstructions() {
   return out;
 }
 
+// The hash word of an exported name: its length, and a hash of its letters.
+static uint32_t exportHash(StringRef name) {
+  int32_t h = 0;
+  for (uint8_t c : name)
+    h = ((int32_t)((uint32_t)h << 1) - (h >> 16)) ^ c;
+  return (uint32_t)name.size() << 16 | ((h ^ (h >> 16)) & 0xffff);
+}
+
 std::vector<uint8_t> Writer::makeLoader() {
   // PEF wants the imported symbols grouped by library. Number them so.
   std::vector<StringRef> libs;
@@ -680,6 +688,10 @@ std::vector<uint8_t> Writer::makeLoader() {
     symWords.push_back(cls << 24 | addString(s->name));
   }
 
+  StringMap<uint32_t> exportStrings;
+  for (const std::string &name : ctx.arg.exportNames)
+    exportStrings[name] = addString(name);
+
   std::vector<uint16_t> relocs = relocInstructions();
 
   uint32_t libsOff = 56;
@@ -689,12 +701,43 @@ std::vector<uint8_t> Writer::makeLoader() {
   uint32_t stringsOff = relOff + 2 * relocs.size();
   uint32_t hashOff = alignTo(stringsOff + strings.size(), 4);
 
-  // One empty hash bucket follows: the program exports nothing.
-  std::vector<uint8_t> l(hashOff + 4);
+  // The export hash table, the hash words and the exported symbols follow. A
+  // program that exports nothing has one empty hash bucket.
+  struct Export {
+    uint32_t hash, bucket, nameOff;
+    uint8_t cls;
+    uint32_t value;
+    uint16_t section;
+  };
+  std::vector<Export> exports;
+  uint32_t power = 0;
+  while (power < 16 && (ctx.arg.exportNames.size() >> power) > 4)
+    ++power;
+  for (const std::string &name : ctx.arg.exportNames) {
+    Symbol *s = xcoff::symtabFind(name);
+    uint32_t h = exportHash(name);
+    exports.push_back(
+        {h, (h ^ (h >> power)) & ((1u << power) - 1), exportStrings[name],
+         (uint8_t)(isCode(s->csect)                 ? 0
+                   : s->csect->smc == XCOFF::XMC_DS ? 2
+                                                    : 1),
+         s->csect->outAddr + s->offset, (uint16_t)(isCode(s->csect) ? 0 : 1)});
+  }
+  llvm::stable_sort(exports, [](const Export &a, const Export &b) {
+    return a.bucket < b.bucket;
+  });
+  uint32_t keysOff = hashOff + (4u << power);
+  uint32_t expOff = keysOff + 4 * exports.size();
+
+  std::vector<uint8_t> l(expOff + 10 * exports.size());
   uint8_t *p = l.data();
-  Symbol *entry = xcoff::symtabFind(ctx.arg.entry);
-  write32be(p + 0, 1); // the main symbol is in the data section
-  write32be(p + 4, entry->csect->outAddr + entry->offset);
+  if (ctx.arg.entry.empty()) {
+    write32be(p + 0, -1); // no main symbol
+  } else {
+    Symbol *entry = xcoff::symtabFind(ctx.arg.entry);
+    write32be(p + 0, 1); // the main symbol is in the data section
+    write32be(p + 4, entry->csect->outAddr + entry->offset);
+  }
   write32be(p + 8, -1); // no initialization function
   write32be(p + 16, -1); // no termination function
   write32be(p + 24, libs.size());
@@ -703,6 +746,23 @@ std::vector<uint8_t> Writer::makeLoader() {
   write32be(p + 36, relOff);
   write32be(p + 40, stringsOff);
   write32be(p + 44, hashOff);
+  write32be(p + 48, power);
+  write32be(p + 52, exports.size());
+  for (uint32_t b = 0, i = 0; b < (1u << power); ++b) {
+    uint32_t first = i;
+    while (i < exports.size() && exports[i].bucket == b)
+      ++i;
+    write32be(p + hashOff + 4 * b,
+              (i - first) << 18 | (i == first ? 0 : first));
+  }
+  for (size_t i = 0; i < exports.size(); ++i) {
+    const Export &e = exports[i];
+    write32be(p + keysOff + 4 * i, e.hash);
+    uint8_t *q = p + expOff + 10 * i;
+    write32be(q, (uint32_t)e.cls << 24 | e.nameOff);
+    write32be(q + 4, e.value);
+    write16be(q + 8, e.section);
+  }
   for (size_t i = 0; i < libs.size(); ++i) {
     uint8_t *e = p + libsOff + 24 * i;
     write32be(e + 0, libNames[i]);
@@ -1144,7 +1204,8 @@ void Writer::run() {
   setMemoryPlan();
   if (errorCount())
     return;
-  checkMemory();
+  if (!ctx.arg.shared)
+    checkMemory();
   if (errorCount())
     return;
 
@@ -1155,12 +1216,16 @@ void Writer::run() {
   const Config &c = ctx.arg;
   if (!c.pefFile.empty())
     writeFile(c.pefFile, pef);
-  if (!c.outputFile.empty()) {
+  // A library is a bare PEF container: it has no partition of its own.
+  if (c.shared && !c.outputFile.empty()) {
+    writeFile(c.outputFile, pef);
+  } else if (!c.outputFile.empty()) {
     std::string name = c.name;
     if (name.empty())
       name = sys::path::stem(c.outputFile).str();
     Resource resources[] = {
-        {"cfrg", 0, makeCfrg(name, c.stack)},
+        {"cfrg", 0,
+         makeCfrg(c.fragmentName.empty() ? name : c.fragmentName, c.stack)},
         {"SIZE", -1,
          makeSize(c.sizeKB, c.minSizeKB.value_or(c.sizeKB), c.backgroundOnly)},
     };

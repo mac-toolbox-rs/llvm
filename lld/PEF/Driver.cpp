@@ -85,12 +85,14 @@ public:
   void linkerMain(ArrayRef<const char *> args);
 
 private:
+  bool entryGiven = false;
   bool parseArgs(ArrayRef<const char *> args);
   void addFile(StringRef path);
   void addLibrary(StringRef name);
   void addObject(MemoryBufferRef mb, StringRef archiveName, const Names &names);
   void selectMembers();
   void readImports(StringRef path);
+  void readPluginHost();
   void resolveUndefined();
   void makeTables();
   void markLive();
@@ -202,8 +204,15 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
     } else if (auto v = value("--stack")) {
       if (StringRef(*v).getAsInteger(10, c.stack))
         error("bad stack size in " + a);
+    } else if (a == "--shared") {
+      c.shared = true;
+    } else if (auto v = value("--plugin-host")) {
+      c.pluginHost = *v;
+    } else if (auto v = value("--export")) {
+      c.exportNames.push_back(*v);
     } else if (auto v = value("--entry")) {
       c.entry = *v;
+      entryGiven = true;
     } else if (memoryOption()) {
     } else if (a.starts_with("--")) {
       warn("ignoring unknown option " + a);
@@ -211,6 +220,7 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
       c.outputFile = *v;
     } else if (auto v = value("-e")) {
       c.entry = *v;
+      entryGiven = true;
     } else if (auto v = value("-L")) {
       c.searchPaths.push_back(*v);
     } else if (auto v = value("-l")) {
@@ -226,6 +236,13 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
           Twine(minStack) + " bytes");
   if (errorCount())
     return false;
+  // A library has a main symbol only if --entry names one.
+  if (c.shared && !entryGiven)
+    c.entry.clear();
+  if (c.shared && !c.pluginHost.empty()) {
+    error("--plugin-host is for a program, not for --shared");
+    return false;
+  }
   xcoff::ctx.keepDebug = !c.debugFile.empty();
   if (c.outputFile.empty() && c.pefFile.empty()) {
     error("no output file (-o)");
@@ -427,6 +444,37 @@ void LinkerDriver::readImports(StringRef path) {
       }
     }
   }
+}
+
+// Read the library that the program is for its plug-ins (--plugin-host): an
+// import index with one library, all of whose functions and data the program
+// exports. The program's fragment gets the library's name. The Code Fragment
+// Manager looks for an import library first among the fragments that the
+// process has, so a plug-in that was linked with the same index gets the
+// program's own functions.
+void LinkerDriver::readPluginHost() {
+  Config &c = ctx.arg;
+  std::optional<MemoryBufferRef> mb = readFile(c.pluginHost);
+  if (!mb)
+    return;
+  Expected<json::Value> v = json::parse(mb->getBuffer());
+  if (!v) {
+    error(c.pluginHost + ": " + toString(v.takeError()));
+    return;
+  }
+  const json::Object *libs = v->getAsObject();
+  const json::Object *lib =
+      libs && libs->size() == 1 ? libs->begin()->second.getAsObject() : nullptr;
+  if (!lib) {
+    error(c.pluginHost + ": not an import index with one library");
+    return;
+  }
+  c.fragmentName = libs->begin()->first.str();
+  for (StringRef kind : {"func", "data"})
+    if (const json::Array *names = lib->getArray(kind))
+      for (const json::Value &n : *names)
+        if (std::optional<StringRef> name = n.getAsString())
+          c.exportNames.push_back(name->str());
 }
 
 // Say what each symbol that no object defines is: one of the bounds of the
@@ -640,7 +688,10 @@ void LinkerDriver::markLive() {
     for (Symbol *s : ctx.tableSlots.lookup(c))
       mark(s->csect);
   }
-  mark(symtabFind(ctx.arg.entry)->csect);
+  if (!ctx.arg.entry.empty())
+    mark(symtabFind(ctx.arg.entry)->csect);
+  for (const std::string &name : ctx.arg.exportNames)
+    mark(symtabFind(name)->csect);
 
   while (!work.empty()) {
     InputCsect *c = work.back();
@@ -674,6 +725,8 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
   }
   for (const std::string &path : c.importFiles)
     readImports(path);
+  if (!c.pluginHost.empty())
+    readPluginHost();
 
   ctx.tables = make<InputCsect>();
   ctx.tables->name = "__array_tables";
@@ -696,7 +749,10 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
   // they and the entry point need.
   for (MemoryBufferRef mb : objectFiles)
     addObject(mb, "", scanNames(mb));
-  wanted.insert(CachedHashStringRef(saver().save(c.entry)));
+  if (!c.entry.empty())
+    wanted.insert(CachedHashStringRef(saver().save(c.entry)));
+  for (const std::string &name : c.exportNames)
+    wanted.insert(CachedHashStringRef(saver().save(name)));
   selectMembers();
   if (errorCount())
     return;
@@ -704,15 +760,24 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
   resolveUndefined();
   makeTables();
 
-  Symbol *e = symtabFind(c.entry);
-  if (!e || e->kind != Symbol::Defined) {
-    error("entry point " + c.entry + " is not defined");
-    return;
+  if (!c.entry.empty()) {
+    Symbol *e = symtabFind(c.entry);
+    if (!e || e->kind != Symbol::Defined) {
+      error("entry point " + c.entry + " is not defined");
+      return;
+    }
+    if (e->csect->smc != XCOFF::XMC_DS) {
+      error("entry point " + c.entry + " has no function descriptor");
+      return;
+    }
   }
-  if (e->csect->smc != XCOFF::XMC_DS) {
-    error("entry point " + c.entry + " has no function descriptor");
-    return;
+  for (const std::string &name : c.exportNames) {
+    Symbol *s = symtabFind(name);
+    if (!s || s->kind != Symbol::Defined)
+      error("exported symbol " + name + " is not defined");
   }
+  if (errorCount())
+    return;
 
   markLive();
   writeResult();
