@@ -210,6 +210,10 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
         error("--segment-size " + *v + ": give 16 to 8192 KiB");
       else
         c.segmentSize = kb * 1024;
+    } else if (auto v = value("--segment-order")) {
+      c.segmentOrder = *v;
+    } else if (a == "--segment-trace") {
+      c.segmentTrace = true;
     } else if (auto v = value("--resident")) {
       c.residentGlobs.push_back(*v);
     } else if (a == "--shared") {
@@ -253,6 +257,10 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
   }
   if (c.segmentSize && c.shared) {
     error("--segment-size is for a program, not for --shared");
+    return false;
+  }
+  if (!c.segmentSize && (!c.segmentOrder.empty() || c.segmentTrace)) {
+    error("--segment-order and --segment-trace need --segment-size");
     return false;
   }
   if (c.segmentSize && !c.debugFile.empty()) {

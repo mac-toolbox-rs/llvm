@@ -33,8 +33,10 @@
 
 #include "Config.h"
 #include "MacFile.h"
+#include "lld/Common/Args.h"
 #include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/ErrorHandler.h"
+#include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Endian.h"
@@ -440,7 +442,8 @@ void Writer::layout() {
         Target t = resolve(c->file, r.symIdx);
         if (t.kind == Target::Null ||
             (t.kind == Target::Csect && !isCode(t.csect)) ||
-            (t.kind == Target::Csect && segOf(t) == segOf(c)))
+            (t.kind == Target::Csect && segOf(t) == segOf(c) &&
+             !ctx.arg.segmentTrace))
           continue;
         if (seg.group.index.try_emplace(destKey(t), seg.group.dests.size())
                 .second)
@@ -497,7 +500,11 @@ void Writer::layout() {
 // --resident names; read-only data; and a function that something other than a
 // descriptor or a branch refers to. The rest goes into segments in link order,
 // which keeps the functions of an object, and the objects of a library,
-// together.
+// together, or in the order that --segment-order gives. That order matters: a
+// program uses a part of nearly every object, so in link order most segments
+// are needed soon. A program linked with --segment-trace, in which every call
+// goes through a slot, writes the functions that it uses in the order of their
+// first call.
 void Writer::assignSegments() {
   DenseSet<const InputCsect *> resident;
   std::vector<GlobPattern> globs;
@@ -623,17 +630,50 @@ void Writer::assignSegments() {
     else if (!movable(c))
       stay.push_back(c);
   }
+  // --segment-order: the functions that the file names come first, in its
+  // order, and all others after them, in segments of their own.
+  std::vector<InputCsect *> order;
+  size_t named = 0;
+  if (!ctx.arg.segmentOrder.empty()) {
+    auto mbOrErr = MemoryBuffer::getFile(ctx.arg.segmentOrder, /*IsText=*/true);
+    if (auto ec = mbOrErr.getError()) {
+      error("cannot open " + ctx.arg.segmentOrder + ": " + ec.message());
+      return;
+    }
+    DenseMap<CachedHashStringRef, uint32_t> rank;
+    for (StringRef line : args::getLines((*mbOrErr)->getMemBufferRef()))
+      rank.try_emplace(CachedHashStringRef(line), rank.size());
+    std::vector<std::pair<uint32_t, InputCsect *>> hot;
+    std::vector<InputCsect *> cold;
+    for (InputCsect *c : code) {
+      if (!movable(c))
+        continue;
+      auto it = rank.find(CachedHashStringRef(c->name));
+      if (it == rank.end())
+        cold.push_back(c);
+      else
+        hot.push_back({it->second, c});
+    }
+    llvm::stable_sort(hot, llvm::less_first());
+    for (auto &[r, c] : hot)
+      order.push_back(c);
+    named = order.size();
+    llvm::append_range(order, cold);
+  } else {
+    llvm::copy_if(code, std::back_inserter(order), movable);
+  }
+
   uint32_t fill = 0;
-  for (InputCsect *c : code) {
-    if (!movable(c))
-      continue;
+  for (size_t i = 0; i < order.size(); ++i) {
+    InputCsect *c = order[i];
     std::vector<InputCsect *> unit = {c};
     if (auto it = tables.find(c); it != tables.end())
       llvm::append_range(unit, it->second);
     uint32_t size = 0;
     for (InputCsect *u : unit)
       size += alignTo(u->size, 1u << u->alignLog2);
-    if (segments.empty() || fill + size > ctx.arg.segmentSize) {
+    if (segments.empty() || fill + size > ctx.arg.segmentSize ||
+        (i == named && i > 0)) {
       segments.emplace_back();
       fill = 0;
     }
@@ -799,7 +839,8 @@ void Writer::writeSegments() {
     error(segmentConfigName + " does not start with its magic number");
     return;
   }
-  write32be(&dataImg[at + 4], segments.size());
+  write32be(&dataImg[at + 4],
+            segments.size() | (ctx.arg.segmentTrace ? 0x80000000u : 0));
   write32be(&dataImg[at + 8], segmentTable);
   fixups[at + 8] = {Fixup::Data};
   write32be(&dataImg[at + 12], 0);
@@ -1043,7 +1084,8 @@ void Writer::applyRelocs(InputCsect *c) {
         dest = t.csect->outAddr + t.offset;
       }
       int64_t disp = (int64_t)dest - (c->outAddr + off);
-      if (std::abs(disp) >= branchReach || segOf(t) != segOf(c)) {
+      if (std::abs(disp) >= branchReach || segOf(t) != segOf(c) ||
+          (segOf(t) && ctx.arg.segmentTrace)) {
         const Group &g = groupFor(c);
         auto it = g.index.find(destKey(t));
         if (it != g.index.end())
@@ -1356,7 +1398,7 @@ void Writer::setMemoryPlan() {
 
 // Stop when the partition options cannot work, or when the minimum partition
 // cannot hold the data section, the stack and the least heap. The code is
-// loaded outside the partition.
+// loaded outside the partition with virtual memory, else it enlarges the partition.
 void Writer::checkMemory() {
   const Config &c = ctx.arg;
   if (c.sizeKB == 0) {

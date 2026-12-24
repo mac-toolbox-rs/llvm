@@ -65,6 +65,8 @@ struct Config {
   bool stackPaint = false;
   uint32_t segmentSize = 0;              // --segment-size in bytes, 0: none
   std::vector<std::string> residentGlobs; // --resident
+  std::string segmentOrder;               // --segment-order: a file
+  bool segmentTrace = false;              // --segment-trace
   bool backgroundOnly = false;
   bool carbon = false;
   bool gc = true;
