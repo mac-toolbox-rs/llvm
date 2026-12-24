@@ -1,0 +1,131 @@
+# RUN: rm -rf %t && split-file %s %t
+# RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections -ppc-min-jump-table-entries=4 %t/a.ll -o %t/a.o
+# RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections %t/rt.ll -o %t/rt.o
+
+## --segment-size cuts the code that need not be resident into containers of
+## their own after the program's.
+# RUN: pef-ld --segment-size 16 --resident .stay --entry main --pef %t/a.pef \
+# RUN:   -o %t/a.bin --map %t/a.map %t/a.o %t/rt.o
+# RUN: FileCheck %s --check-prefix=MAP < %t/a.map
+# RUN: %python %t/dump.py %t/a.pef | FileCheck %s
+
+## The entry point, what --resident names, and what loads a segment stay.
+# MAP-DAG: code {{.*}} .main
+# MAP-DAG: code {{.*}} .stay
+# MAP-DAG: code {{.*}} .__mac_segment_fault
+# MAP-DAG: code {{.*}} .loader
+## A function's jump table goes where the function goes.
+# MAP-DAG: seg1 {{.*}} .big1
+# MAP-DAG: seg2 {{.*}} .big2
+# MAP-DAG: seg2 {{.*}} .pick
+# MAP-DAG: seg2 {{.*}} .rodata.jmp..pick
+
+# CHECK:      2 segments
+# CHECK-NEXT: segment 1: container ok, aligned, functions 1, others 0
+# CHECK-NEXT: stub ok, slot holds the stub
+# CHECK-NEXT: segment 2: container ok, aligned, functions 2, others 1
+# CHECK-NEXT: stub ok, slot holds the stub
+# CHECK-NEXT: stub ok, slot holds the stub
+# CHECK-NEXT: end of the file
+
+## The options that do not go together, and a program without the C library.
+# RUN: not pef-ld --segment-size 16 --shared -o %t/x %t/a.o %t/rt.o 2>&1 | \
+# RUN:   FileCheck %s --check-prefix=SHARED
+# SHARED: --segment-size is for a program, not for --shared
+# RUN: not pef-ld --segment-size 5 -o %t/x %t/a.o %t/rt.o 2>&1 | \
+# RUN:   FileCheck %s --check-prefix=SIZE
+# SIZE: --segment-size 5: give 16 to 8192 KiB
+# RUN: not pef-ld --segment-size 16 -o %t/x %t/a.o 2>&1 | \
+# RUN:   FileCheck %s --check-prefix=NOLIB
+# NOLIB: --segment-size needs the C library's __mac_segment_fault
+
+#--- a.ll
+target triple = "powerpc-apple-macos9"
+@table = global [2 x ptr] [ptr @big1, ptr @big2]
+define i32 @main() {
+  %a = call i32 @big1(i32 1)
+  %b = call i32 @pick(i32 %a)
+  %c = call i32 @stay(i32 %b)
+  %p = load volatile ptr, ptr @table
+  %d = call i32 %p(i32 %c)
+  ret i32 %d
+}
+define i32 @stay(i32 %x) noinline {
+  %y = call i32 @big2(i32 %x)
+  ret i32 %y
+}
+define i32 @big1(i32 %x) noinline {
+  call void asm sideeffect ".space 12000", ""()
+  ret i32 %x
+}
+define i32 @big2(i32 %x) noinline {
+  call void asm sideeffect ".space 12000", ""()
+  ret i32 %x
+}
+define i32 @pick(i32 %x) noinline {
+  switch i32 %x, label %d [ i32 0, label %a
+                            i32 1, label %b
+                            i32 2, label %c
+                            i32 3, label %e
+                            i32 4, label %f ]
+a:
+  %r0 = call i32 @big1(i32 7)
+  ret i32 %r0
+b:
+  %r1 = call i32 @big2(i32 9)
+  ret i32 %r1
+c:
+  %r2 = call i32 @stay(i32 5)
+  ret i32 %r2
+e:
+  call void asm sideeffect "nop", ""()
+  ret i32 11
+f:
+  call void asm sideeffect "nop", ""()
+  ret i32 77
+d:
+  ret i32 3
+}
+#--- rt.ll
+target triple = "powerpc-apple-macos9"
+@__mac_segment_config = global [4 x i32] [i32 1397049172, i32 0, i32 0, i32 0]
+define void @__mac_segment_fault() {
+  call void @loader()
+  ret void
+}
+define void @loader() noinline {
+  %p = load volatile i32, ptr @__mac_segment_config
+  ret void
+}
+#--- dump.py
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+def sections(at):
+    n = struct.unpack_from('>H', b, at + 32)[0]
+    return [struct.unpack_from('>iIIIIIBBBB', b, at + 40 + 28 * i) for i in range(n)]
+code, data = (at[5] for at in sections(0)[:2])
+word = lambda at: struct.unpack_from('>I', b, at)[0]
+config = next(o for o in range(data, len(b), 4) if b[o:o + 4] == b'SEGT')
+count, table = word(config + 4), word(config + 8)
+print(count, 'segments')
+end = 0
+toc = None
+for i in range(count):
+    offset, size, stubs = struct.unpack_from('>III', b, data + table + 24 * i)
+    s = sections(offset)
+    ok = b[offset:offset + 12] == b'Joy!peffpwpc' and [x[6] for x in s] == [0, 4]
+    base = offset + s[0][5]
+    magic, functions, others, slots = struct.unpack_from('>4sIII', b, base)
+    print(f"segment {i + 1}: container {'ok' if ok and magic == b'SEGT' else 'BAD'},",
+          f"{'aligned' if offset % 4096 == 0 else 'NOT ALIGNED'}, functions {functions}, others {others}")
+    for f in range(functions):
+        slot, target = struct.unpack_from('>II', b, base + slots + 8 * f)
+        at = code + stubs + 16 * f
+        hi, lo, seg, br = (word(at + 4 * k) for k in range(4))
+        lo = (lo & 0xffff) - ((lo & 0x8000) << 1)
+        r2 = slot - (((hi & 0xffff) << 16) + lo)
+        toc = r2 if toc is None else toc
+        good = hi >> 16 == 0x3d82 and seg == 0x38000000 | i and br >> 26 == 18 and (r2 - toc) % 2**32 == 0
+        print('stub', 'ok,' if good else 'BAD,', 'slot holds the stub' if word(data + slot) == stubs + 16 * f else 'BAD SLOT')
+    end = offset + size
+print('end of the file' if end == len(b) else 'BAD END')
