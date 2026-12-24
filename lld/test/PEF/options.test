@@ -68,11 +68,11 @@
 ; WEAK: error: weak.json: "weak" of ThreadsLib is not true or false
 ; RUN: not pef-ld -o no.bin a.o --carbon --imports none.json 2>&1 | FileCheck %s --check-prefix=CARBON
 ; CARBON: error: none.json: has no CarbonLib, which --carbon needs
-;; The last --imports counts.
+;; Of several --imports, the first that has a name counts.
 ; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj call.ll -o call.o
 ; RUN: pef-ld -o c.bin --pef c.pef call.o --imports x.json --imports y.json
-; RUN: %python %S/Inputs/pefdump.py c.pef | FileCheck %s --check-prefix=LAST
-; LAST: library Y flags
+; RUN: %python %S/Inputs/pefdump.py c.pef | FileCheck %s --check-prefix=FIRST
+; FIRST: library X flags
 ; RUN: not pef-ld -o no.bin call.o 2>&1 | FileCheck %s --check-prefix=NOINDEX
 ; NOINDEX: error: undefined symbol: .f
 ; NOINDEX: >>> no import index was read: a function of Mac OS needs --imports

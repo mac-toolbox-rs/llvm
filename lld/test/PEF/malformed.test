@@ -42,6 +42,11 @@
 # RUN: pef-ld -o a.bin --pef a.pef --debug-file a.xcoff branch.o f.o
 # RUN: llvm-objdump -d --no-show-raw-insn a.xcoff | FileCheck %s --check-prefix=BRANCH
 # BRANCH: b 0x{{[0-9a-f]+}} <.f+0x4>
+## Not when f is in a segment: the branch goes there through a thunk, which
+## has the function's start.
+# RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections rt.ll -o rt.o
+# RUN: not pef-ld --segment-size 16 -o a.bin branch.o f.o rt.o 2>&1 | FileCheck %s --check-prefix=THUNK
+# THUNK: error: branch.o: .main+0x0: branch to an offset from a function that it does not reach directly
 # RUN: yaml2obj branch.yaml -DNAME=.SysBeep -DINSN=48000005 -o import.o
 # RUN: not pef-ld -o a.bin import.o --imports %S/Inputs/imports.json 2>&1 | FileCheck %s --check-prefix=IMPORT
 # IMPORT: error: import.o: {{.*}}: call to import SysBeep plus an offset
@@ -126,6 +131,13 @@ Symbols:
         SectionOrLength:        4
         SymbolAlignmentAndType: 17
         StorageMappingClass:    XMC_DS
+#--- rt.ll
+target triple = "powerpc-apple-macos9"
+@__mac_segment_config = global [4 x i32] [i32 1397049172, i32 0, i32 0, i32 0]
+define void @__mac_segment_fault() {
+  %p = load volatile i32, ptr @__mac_segment_config
+  ret void
+}
 #--- f.yaml
 --- !XCOFF
 FileHeader:

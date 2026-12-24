@@ -39,6 +39,7 @@
 #include "lld/Common/Version.h"
 #include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/BinaryFormat/Magic.h"
@@ -61,6 +62,24 @@ using lld::xcoff::symtabFind;
 
 namespace lld::pef {
 Ctx ctx;
+
+bool readAt(sys::fs::file_t fd, void *to, uint64_t size, uint64_t off) {
+  char *p = static_cast<char *>(to);
+  while (size) {
+    Expected<size_t> n =
+        sys::fs::readNativeFileSlice(fd, MutableArrayRef<char>(p, size), off);
+    if (!n) {
+      consumeError(n.takeError());
+      return false;
+    }
+    if (*n == 0)
+      return false;
+    p += *n;
+    off += *n;
+    size -= *n;
+  }
+  return true;
+}
 
 namespace {
 // The options of Options.td and CommonOptions.td.
@@ -95,13 +114,22 @@ struct Names {
   std::vector<StringRef> defined, referenced;
 };
 
+// An object, whole or without the contents of its text section.
+struct Input {
+  MemoryBufferRef mb;
+  StringRef path;      // the file that has the text, and
+  uint64_t offset = 0; // where the object starts in it
+  uint64_t size = 0;   // the object's size; 0 when mb is the whole object
+  std::unique_ptr<MemoryBuffer> owned = {}; // mb's, when size is not 0
+};
+
 // A member of an archive, which is linked when the program needs it.
 struct Member {
   StringRef archive;
-  MemoryBufferRef mb;
+  Input in;
   bool scanned = false;
   bool linked = false;
-  Names names{};
+  Names names = {};
 };
 
 class LinkerDriver {
@@ -109,20 +137,26 @@ public:
   void linkerMain(ArrayRef<const char *> args);
 
 private:
+  bool entryGiven = false;
+  bool hasCarbon = false; // an import index has CarbonLib
   bool parseArgs(ArrayRef<const char *> args);
   void addFile(StringRef path);
   void addLibrary(StringRef name);
-  void addObject(MemoryBufferRef mb, StringRef archiveName, const Names &names);
+  bool addInParts(StringRef path);
+  void addObject(Input &in, StringRef archiveName, Names names);
+  StringRef intern(StringRef name);
   void selectMembers();
   void readImports(StringRef path);
+  void readPluginHost();
   void resolveUndefined();
   void makeTables();
   void markLive();
 
   std::vector<std::string> inputs; // files and "-l" names, in order
-  std::vector<MemoryBufferRef> objectFiles;
+  std::vector<Input> objectFiles;
   std::vector<Member> pool; // the members of all archives, in order
   DenseSet<CachedHashStringRef> defined, wanted;
+  UniqueStringSaver localNames{bAlloc()};
 };
 
 std::optional<MemoryBufferRef> readFile(StringRef path) {
@@ -191,13 +225,26 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
   c.pefFile = args.getLastArgValue(OPT_pef);
   c.entry = args.getLastArgValue(OPT_e, "main");
   c.carbon = args.hasArg(OPT_carbon);
-  // The last --imports counts: a library's place in the index decides which
-  // library a name comes from, and two files have no common order.
-  if (const opt::Arg *a = args.getLastArg(OPT_imports)) {
-    c.importFile = a->getValue();
-    if (c.importFile.empty())
-      error("--imports: the file has no name");
+  // Several --imports are read in their order, and the first that has a name
+  // counts: a plug-in names its host's index before the system's.
+  c.importFiles = args.getAllArgValues(OPT_imports);
+  if (llvm::is_contained(c.importFiles, ""))
+    error("--imports: the file has no name");
+  c.shared = args.hasArg(OPT_shared);
+  c.pluginHost = args.getLastArgValue(OPT_plugin_host);
+  c.exportNames = args.getAllArgValues(OPT_export);
+  entryGiven = args.hasArg(OPT_e);
+  for (const opt::Arg *a : args.filtered(OPT_segment_size)) {
+    uint32_t kb;
+    if (StringRef(a->getValue()).getAsInteger(10, kb) || kb < 16 || kb > 8192)
+      error("--segment-size " + StringRef(a->getValue()) +
+            ": give 16 to 8192 KiB");
+    else
+      c.segmentSize = kb * 1024;
   }
+  c.segmentOrder = args.getLastArgValue(OPT_segment_order);
+  c.segmentTrace = args.hasArg(OPT_segment_trace);
+  c.residentGlobs = args.getAllArgValues(OPT_resident);
   for (const opt::Arg *a : args.filtered(OPT_size)) {
     uint32_t kb;
     if (StringRef(a->getValue()).getAsInteger(10, kb) || kb > 0x3fffff)
@@ -228,6 +275,25 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
           Twine(minStack) + " bytes");
   if (errorCount())
     return false;
+  // A library has a main symbol only if --entry names one.
+  if (c.shared && !entryGiven)
+    c.entry.clear();
+  if (c.shared && !c.pluginHost.empty()) {
+    error("--plugin-host is for a program, not for --shared");
+    return false;
+  }
+  if (c.segmentSize && c.shared) {
+    error("--segment-size is for a program, not for --shared");
+    return false;
+  }
+  if (!c.segmentSize && (!c.segmentOrder.empty() || c.segmentTrace)) {
+    error("--segment-order and --segment-trace need --segment-size");
+    return false;
+  }
+  if (c.segmentSize && !c.debugFile.empty()) {
+    error("--segment-size does not work with --debug-file yet");
+    return false;
+  }
   xcoff::ctx.keepDebug = !c.debugFile.empty();
   if (c.outputFile.empty() && c.pefFile.empty()) {
     error("no output file (-o)");
@@ -285,18 +351,253 @@ Names scanNames(MemoryBufferRef mb) {
   return names;
 }
 
-void LinkerDriver::addObject(MemoryBufferRef mb, StringRef archiveName,
-                             const Names &names) {
-  ObjFile *f = make<ObjFile>(mb, archiveName);
+// Read the contents of a csect that are not in memory yet, because the
+// linker looks at them before it writes the program.
+static void readContents(InputCsect *c) {
+  if (!c->dataOffset)
+    return;
+  auto [path, start] = ctx.textOf.lookup(c->file);
+  auto *p = bAlloc().Allocate<uint8_t>(c->size);
+  Expected<sys::fs::file_t> fd = sys::fs::openNativeFileForRead(path);
+  if (!fd) {
+    error("cannot open " + path + ": " + toString(fd.takeError()));
+    return;
+  }
+  if (!readAt(*fd, p, c->size, start + c->dataOffset))
+    error("cannot read " + toString(c->file));
+  (void)sys::fs::closeFile(*fd);
+  c->data = ArrayRef<uint8_t>(p, c->size);
+  c->dataOffset = 0;
+}
+
+// The linker's one copy of a name: the symbol table's, when it has the name.
+StringRef LinkerDriver::intern(StringRef name) {
+  auto it = xcoff::ctx.symtab.find(name);
+  return it != xcoff::ctx.symtab.end() ? it->getKey() : localNames.save(name);
+}
+
+void LinkerDriver::addObject(Input &in, StringRef archiveName, Names names) {
+  ObjFile *f = make<ObjFile>(in.mb, archiveName);
+  f->textLeftOut = in.size;
+  if (in.size)
+    ctx.textOf[f] = {in.path, in.offset};
   xcoff::ctx.objects.push_back(f);
   f->parse();
+  // What goes to the data section although it is in the text section.
+  for (InputCsect *c : f->csects)
+    if (c->dataOffset && c->smc != XCOFF::XMC_PR && c->smc != XCOFF::XMC_RO &&
+        c->smc != XCOFF::XMC_DB && c->smc != XCOFF::XMC_GL &&
+        c->smc != XCOFF::XMC_XO && c->smc != XCOFF::XMC_SV)
+      readContents(c);
+  // Keep the names and the data, and release the rest of the object: a large
+  // program has hundreds of megabytes of symbol tables and relocations.
+  if (in.owned) {
+    for (InputCsect *c : f->csects) {
+      c->name = intern(c->name);
+      if (!c->data.empty())
+        c->data = c->data.copy(bAlloc());
+    }
+    for (std::vector<StringRef> *list : {&names.defined, &names.referenced})
+      for (StringRef &n : *list)
+        n = intern(n);
+    f->obj.reset();
+    f->mb =
+        MemoryBufferRef(StringRef(), saver().save(in.mb.getBufferIdentifier()));
+    in.owned.reset();
+  }
   for (StringRef n : names.defined)
     defined.insert(CachedHashStringRef(n));
   for (StringRef n : names.referenced)
     wanted.insert(CachedHashStringRef(n));
 }
 
+// Read the object of size bytes at offset off, but not the contents of its
+// text section, nor of the sections that are not linked (a Rust library keeps
+// its metadata in one). The result is an object with the headers, the data,
+// the relocations and the symbols, with their places in the headers changed.
+// Null when it is not a 32-bit object that this understands.
+static std::unique_ptr<MemoryBuffer> readWithoutText(sys::fs::file_t fd,
+                                                     uint64_t off,
+                                                     uint64_t size,
+                                                     StringRef name) {
+  XCOFFFileHeader32 fh;
+  if (size < sizeof fh || !readAt(fd, &fh, sizeof fh, off) ||
+      fh.Magic != XCOFF::XCOFF32)
+    return nullptr;
+  uint64_t heads = sizeof fh + fh.AuxHeaderSize +
+                   (uint64_t)fh.NumberOfSections * sizeof(XCOFFSectionHeader32);
+  if (heads > size)
+    return nullptr;
+  std::vector<char> h(heads);
+  if (!readAt(fd, h.data(), heads, off))
+    return nullptr;
+  auto *secs = reinterpret_cast<XCOFFSectionHeader32 *>(h.data() + sizeof fh +
+                                                        fh.AuxHeaderSize);
+
+  // The parts to read: their places in the file, and in the result.
+  struct Part {
+    uint64_t from, size, to;
+  };
+  std::vector<Part> parts;
+  uint64_t end = heads;
+  auto add = [&](uint64_t from, uint64_t n) -> uint32_t {
+    end = alignTo(end, 4);
+    parts.push_back({from, n, end});
+    end += n;
+    return parts.back().to;
+  };
+  for (unsigned i = 0; i < fh.NumberOfSections; ++i) {
+    XCOFFSectionHeader32 &s = secs[i];
+    uint32_t type = s.Flags & 0xffff;
+    if (type == XCOFF::STYP_OVRFLO)
+      return nullptr; // more than 65534 relocations: read it whole
+    if (type == XCOFF::STYP_DATA && s.FileOffsetToRawData)
+      s.FileOffsetToRawData = add(s.FileOffsetToRawData, s.SectionSize);
+    if ((type == XCOFF::STYP_DATA || type == XCOFF::STYP_TEXT) &&
+        s.NumberOfRelocations)
+      s.FileOffsetToRelocationInfo =
+          add(s.FileOffsetToRelocationInfo,
+              (uint64_t)s.NumberOfRelocations * sizeof(XCOFFRelocation32));
+  }
+  if (fh.SymbolTableOffset) {
+    // The string table comes after the symbols, and starts with its size.
+    uint64_t from = fh.SymbolTableOffset;
+    uint64_t syms = (uint64_t)(uint32_t)fh.NumberOfSymTableEntries *
+                    XCOFF::SymbolTableEntrySize;
+    support::ubig32_t strings;
+    strings = 0;
+    if (from + syms + 4 <= size && !readAt(fd, &strings, 4, off + from + syms))
+      return nullptr;
+    reinterpret_cast<XCOFFFileHeader32 *>(h.data())->SymbolTableOffset =
+        add(from, syms + strings);
+  }
+  for (const Part &p : parts)
+    if (p.from + p.size > size)
+      return nullptr;
+  std::unique_ptr<WritableMemoryBuffer> buf =
+      WritableMemoryBuffer::getNewUninitMemBuffer(end, name);
+  if (!buf)
+    return nullptr;
+  memcpy(buf->getBufferStart(), h.data(), heads);
+  for (const Part &p : parts)
+    if (!readAt(fd, buf->getBufferStart() + p.to, p.size, off + p.from))
+      return nullptr;
+  return buf;
+}
+
+// An object of another system, which somebody may have meant to link.
+static bool isForeign(file_magic magic) {
+  return magic == file_magic::bitcode || magic == file_magic::elf_relocatable ||
+         magic == file_magic::macho_object ||
+         magic == file_magic::coff_object || magic == file_magic::xcoff_object_64;
+}
+
+static void warnForeign(StringRef path, StringRef member) {
+  warn(path + "(" + member +
+       "): not a 32-bit XCOFF object; it and other such members are not "
+       "linked");
+}
+
+// Read an archive's objects, or an object, without what the linker does not
+// need until it writes the program. False when the file has to be read whole.
+bool LinkerDriver::addInParts(StringRef path) {
+  uint64_t fileSize;
+  if (xcoff::ctx.keepDebug || sys::fs::file_size(path, fileSize))
+    return false;
+  Expected<sys::fs::file_t> fdOr = sys::fs::openNativeFileForRead(path);
+  if (!fdOr) {
+    consumeError(fdOr.takeError());
+    return false;
+  }
+  sys::fs::file_t fd = *fdOr;
+  scope_exit close([&] { (void)sys::fs::closeFile(fd); });
+  StringRef file = saver().save(path);
+
+  char magic[8];
+  if (fileSize < sizeof magic || !readAt(fd, magic, sizeof magic, 0))
+    return false;
+  if (StringRef(magic, 8) != "!<arch>\n") {
+    std::unique_ptr<MemoryBuffer> b = readWithoutText(fd, 0, fileSize, file);
+    if (!b)
+      return false;
+    MemoryBufferRef mb = b->getMemBufferRef();
+    objectFiles.push_back({mb, file, 0, fileSize, std::move(b)});
+    return true;
+  }
+
+  std::vector<Member> members;
+  std::string longNames, foreignName;
+  bool foreign = false;
+  for (uint64_t pos = 8; pos + 60 <= fileSize;) {
+    char h[60];
+    uint64_t size, nameSize = 0;
+    if (!readAt(fd, h, sizeof h, pos) || h[58] != '`' || h[59] != '\n' ||
+        StringRef(h + 48, 10).rtrim().getAsInteger(10, size))
+      return false;
+    uint64_t start = pos + 60;
+    if (start + size > fileSize)
+      return false;
+    pos = start + alignTo(size, 2);
+    StringRef field = StringRef(h, 16).rtrim();
+    std::string name;
+    if (field == "//") { // GNU: the long names
+      longNames.resize(size);
+      if (!readAt(fd, longNames.data(), size, start))
+        return false;
+      continue;
+    }
+    if (field == "/" || field == "/SYM64/")
+      continue;                       // the index
+    if (field.consume_front("#1/")) { // BSD: the name comes first
+      if (field.getAsInteger(10, nameSize) || nameSize > size)
+        return false;
+      name.resize(nameSize);
+      if (!readAt(fd, name.data(), nameSize, start))
+        return false;
+      name.resize(strnlen(name.data(), nameSize));
+    } else if (field.consume_front("/")) {
+      uint64_t at;
+      if (field.getAsInteger(10, at) || at >= longNames.size())
+        return false;
+      StringRef s = StringRef(longNames).substr(at);
+      s = s.take_until([](char c) { return c == '\n'; });
+      s.consume_back("/");
+      name = s.str();
+    } else {
+      field.consume_back("/");
+      name = field.str();
+    }
+    start += nameSize;
+    size -= nameSize;
+    // Other members, and the metadata of a Rust library, are not for the
+    // linker.
+    char m[32];
+    size_t have = std::min<uint64_t>(size, sizeof m);
+    if (name == "lib.rmeta" || !readAt(fd, m, have, start))
+      continue;
+    file_magic magic = identify_magic(StringRef(m, have));
+    if (isForeign(magic) && !foreign) {
+      foreign = true;
+      foreignName = name;
+    }
+    if (size < 20 || magic != file_magic::xcoff_object_32)
+      continue;
+    std::unique_ptr<MemoryBuffer> b = readWithoutText(fd, start, size, name);
+    if (!b)
+      return false;
+    MemoryBufferRef mb = b->getMemBufferRef();
+    members.push_back({file, {mb, file, start, size, std::move(b)}});
+  }
+  if (foreign)
+    warnForeign(path, foreignName);
+  for (Member &m : members)
+    pool.push_back(std::move(m));
+  return true;
+}
+
 void LinkerDriver::addFile(StringRef path) {
+  if (addInParts(path))
+    return;
   std::optional<MemoryBufferRef> mb = readFile(path);
   if (!mb)
     return;
@@ -319,16 +620,10 @@ void LinkerDriver::addFile(StringRef path) {
       // the linker.
       file_magic magic = identify_magic(member->getBuffer());
       if (magic == file_magic::xcoff_object_32)
-        pool.push_back({mb->getBufferIdentifier(), *member});
-      else if (magic == file_magic::bitcode ||
-               magic == file_magic::elf_relocatable ||
-               magic == file_magic::macho_object ||
-               magic == file_magic::coff_object ||
-               magic == file_magic::xcoff_object_64) {
+        pool.push_back({mb->getBufferIdentifier(), {*member, {}}});
+      else if (isForeign(magic)) {
         if (!foreign)
-          warn(path + "(" + member->getBufferIdentifier() +
-               "): not a 32-bit XCOFF object; it and other such members are "
-               "not linked");
+          warnForeign(path, member->getBufferIdentifier());
         foreign = true;
       }
     }
@@ -338,7 +633,7 @@ void LinkerDriver::addFile(StringRef path) {
     return;
   }
   case file_magic::xcoff_object_32:
-    objectFiles.push_back(*mb);
+    objectFiles.push_back({*mb, {}});
     return;
   default:
     error(path + ": not a 32-bit XCOFF object or an archive");
@@ -379,19 +674,22 @@ void LinkerDriver::selectMembers() {
       if (m.linked)
         continue;
       if (!m.scanned) {
-        m.names = scanNames(m.mb);
+        m.names = scanNames(m.in.mb);
         m.scanned = true;
       }
       if (!needed(m))
         continue;
       if (ctx.arg.verbose)
-        message("linking " + m.mb.getBufferIdentifier() + " of " + m.archive);
-      addObject(m.mb, m.archive, m.names);
+        message("linking " + m.in.mb.getBufferIdentifier() + " of " +
+                m.archive);
+      addObject(m.in, m.archive, std::move(m.names));
       m.linked = true;
       changed = true;
       break;
     }
   }
+  // Release the members that the program does not need.
+  std::vector<Member>().swap(pool);
 }
 
 // Read an import index: {"LibName": {"func": [...], "data": [...],
@@ -413,8 +711,7 @@ void LinkerDriver::readImports(StringRef path) {
     error(path + ": not an import index");
     return;
   }
-  if (ctx.arg.carbon && !libs->get("CarbonLib"))
-    error(path + ": has no CarbonLib, which --carbon needs");
+  hasCarbon |= libs->get("CarbonLib") != nullptr;
   std::vector<StringRef> order;
   for (const auto &kv : *libs)
     if (ctx.arg.carbon || kv.first != "CarbonLib")
@@ -462,6 +759,43 @@ void LinkerDriver::readImports(StringRef path) {
       }
     }
   }
+}
+
+// Read the library that the program is for its plug-ins (--plugin-host): an
+// import index with one library, all of whose functions and data the program
+// exports. The program's fragment gets the library's name. The Code Fragment
+// Manager looks for an import library first among the fragments that the
+// process has, so a plug-in that was linked with the same index gets the
+// program's own functions.
+void LinkerDriver::readPluginHost() {
+  Config &c = ctx.arg;
+  std::optional<MemoryBufferRef> mb = readFile(c.pluginHost);
+  if (!mb)
+    return;
+  Expected<json::Value> v = json::parse(mb->getBuffer());
+  if (!v) {
+    error(c.pluginHost + ": " + toString(v.takeError()));
+    return;
+  }
+  const json::Object *libs = v->getAsObject();
+  const json::Object *lib =
+      libs && libs->size() == 1 ? libs->begin()->second.getAsObject() : nullptr;
+  if (!lib) {
+    error(c.pluginHost + ": not an import index with one library");
+    return;
+  }
+  std::optional<std::string> name = toMacRoman(libs->begin()->first);
+  if (!name) {
+    error(c.pluginHost + ": the library's name has a character that Mac OS "
+                         "Roman does not have");
+    return;
+  }
+  c.fragmentName = *name;
+  for (StringRef kind : {"func", "data"})
+    if (const json::Array *names = lib->getArray(kind))
+      for (const json::Value &n : *names)
+        if (std::optional<StringRef> name = n.getAsString())
+          c.exportNames.push_back(name->str());
 }
 
 // Say what each symbol that no object defines is: one of the bounds of the
@@ -613,6 +947,7 @@ void LinkerDriver::makeTables() {
     bounds[t][0] = pos;
     for (const Entry &e : lists[t]) {
       if (e.data) {
+        readContents(e.data);
         e.data->out = OutKind::Data;
         e.data->alignLog2 = 2;
         ctx.tableParts.push_back(e.data);
@@ -681,7 +1016,13 @@ void LinkerDriver::markLive() {
     for (Symbol *s : ctx.tableSlots.lookup(c))
       mark(s->csect);
   }
-  mark(symtabFind(ctx.arg.entry)->csect);
+  if (!ctx.arg.entry.empty())
+    mark(symtabFind(ctx.arg.entry)->csect);
+  for (const std::string &name : ctx.arg.exportNames)
+    mark(symtabFind(name)->csect);
+  if (ctx.arg.segmentSize)
+    for (StringRef name : {segmentFaultName, segmentConfigName})
+      mark(symtabFind(name)->csect);
 
   while (!work.empty()) {
     InputCsect *c = work.back();
@@ -703,18 +1044,22 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
 
   // The import index is imports.json in a library directory, unless
   // --imports names it.
-  if (c.importFile.empty()) {
+  if (c.importFiles.empty()) {
     for (const std::string &dir : c.searchPaths) {
       SmallString<128> p(dir);
       sys::path::append(p, "imports.json");
       if (sys::fs::exists(p)) {
-        c.importFile = std::string(p);
+        c.importFiles.push_back(std::string(p));
         break;
       }
     }
   }
-  if (!c.importFile.empty())
-    readImports(c.importFile);
+  for (const std::string &path : c.importFiles)
+    readImports(path);
+  if (c.carbon && !c.importFiles.empty() && !hasCarbon && !errorCount())
+    error(c.importFiles.back() + ": has no CarbonLib, which --carbon needs");
+  if (!c.pluginHost.empty())
+    readPluginHost();
 
   ctx.tables = make<InputCsect>();
   ctx.tables->name = "__array_tables";
@@ -735,9 +1080,16 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
 
   // The objects named on the command line, then the archive members that
   // they and the entry point need.
-  for (MemoryBufferRef mb : objectFiles)
-    addObject(mb, "", scanNames(mb));
-  wanted.insert(CachedHashStringRef(saver().save(c.entry)));
+  for (Input &in : objectFiles)
+    addObject(in, "", scanNames(in.mb));
+  if (!c.entry.empty())
+    wanted.insert(CachedHashStringRef(saver().save(c.entry)));
+  for (const std::string &name : c.exportNames)
+    wanted.insert(CachedHashStringRef(saver().save(name)));
+  if (c.segmentSize) {
+    wanted.insert(CachedHashStringRef(segmentFaultName));
+    wanted.insert(CachedHashStringRef(segmentConfigName));
+  }
   selectMembers();
   if (errorCount())
     return;
@@ -745,15 +1097,30 @@ void LinkerDriver::linkerMain(ArrayRef<const char *> args) {
   resolveUndefined();
   makeTables();
 
-  Symbol *e = symtabFind(c.entry);
-  if (!e || e->kind != Symbol::Defined) {
-    error("entry point " + c.entry + " is not defined");
-    return;
+  if (!c.entry.empty()) {
+    Symbol *e = symtabFind(c.entry);
+    if (!e || e->kind != Symbol::Defined) {
+      error("entry point " + c.entry + " is not defined");
+      return;
+    }
+    if (e->csect->smc != XCOFF::XMC_DS) {
+      error("entry point " + c.entry + " has no function descriptor");
+      return;
+    }
   }
-  if (e->csect->smc != XCOFF::XMC_DS) {
-    error("entry point " + c.entry + " has no function descriptor");
-    return;
+  for (const std::string &name : c.exportNames) {
+    Symbol *s = symtabFind(name);
+    if (!s || s->kind != Symbol::Defined)
+      error("exported symbol " + name + " is not defined");
   }
+  if (c.segmentSize)
+    for (StringRef name : {segmentFaultName, segmentConfigName}) {
+      Symbol *s = symtabFind(name);
+      if (!s || s->kind != Symbol::Defined)
+        error("--segment-size needs the C library's " + name);
+    }
+  if (errorCount())
+    return;
 
   markLive();
   writeResult();

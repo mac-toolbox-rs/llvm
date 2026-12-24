@@ -33,13 +33,19 @@
 
 #include "Config.h"
 #include "MacFile.h"
+#include "lld/Common/Args.h"
+#include "lld/Common/CommonLinkerContext.h"
 #include "lld/Common/ErrorHandler.h"
+#include "llvm/ADT/CachedHashString.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Endian.h"
-#include "llvm/Support/FileOutputBuffer.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
+#include "llvm/Support/GlobPattern.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/raw_ostream.h"
+#include <deque>
 #include <map>
 #include <optional>
 
@@ -67,6 +73,50 @@ constexpr uint32_t glue[] = {
     0x4e800420, // bctr
 };
 
+// A branch that does not reach its target (32 MiB) goes through a thunk: load
+// the target's address from the TOC and jump. The TOC does not change.
+constexpr uint32_t thunk[] = {
+    0x3d820000, // addis r12, r2, slot@u
+    0x818c0000, // lwz   r12, slot@l(r12)
+    0x7d8903a6, // mtctr r12
+    0x4e800420, // bctr
+};
+// How much code shares one block of thunks, and how far a direct branch goes.
+constexpr uint32_t thunkGroup = 0x1000000;
+constexpr int64_t branchReach = 0x1f00000;
+
+// --segment-size: the code that need not be resident is cut into segments, each
+// a PEF container of its own after the program's in the data fork, which the C
+// library (segment.c) has the Code Fragment Manager prepare when the program
+// first calls into it.
+//
+// A segment has code only. Its functions use the program's data and TOC, so a
+// call into a segment is a thunk, which loads the function's address from a
+// word of the data section (its slot: the first word of its descriptor, or a
+// word of its own) and jumps there. While the segment is not in memory, the
+// slot holds the address of the function's stub, in the resident code:
+constexpr uint32_t stub[] = {
+    0x3d820000, // addis r12, r2, slot@u
+    0x398c0000, // addi  r12, r12, slot@l
+    0x38000000, // li    r0, segment
+    0x48000000, // b     __mac_segment_fault
+};
+// which loads the segment, writes the real addresses into the slots, and jumps
+// through this one. A function pointer is the address of a descriptor, so it
+// stays the same whether the segment is in memory or not.
+//
+// A segment starts with a header of 4 words: 'SEGT', how many slots belong to
+// functions, how many to other things (jump tables), and where the table of
+// slots is. The table has two words for each slot, its offset in the data
+// section and the target's in the segment. The stubs of the functions are in
+// the order of the table.
+constexpr uint32_t segmentMagic = 0x53454754;
+constexpr uint32_t segmentHeader = 16;
+// The words of the C library's struct for one segment (segment.c): the
+// container's place in the data fork and its size, the first stub, and three
+// words that the library uses.
+constexpr uint32_t segmentEntry = 24;
+
 // What a relocation refers to.
 struct Target {
   enum Kind { Csect, Import, Null } kind = Null;
@@ -82,6 +132,27 @@ struct Fixup {
   ImportSym *import = nullptr;
 };
 
+// A file to write, in pieces: a program can have hundreds of megabytes, which
+// should not be in memory twice. A piece belongs to someone else, unless it
+// is moved in.
+struct Pieces {
+  std::vector<ArrayRef<uint8_t>> list;
+  std::deque<std::vector<uint8_t>> owned;
+  uint64_t size = 0;
+
+  void add(ArrayRef<uint8_t> piece) {
+    list.push_back(piece);
+    size += piece.size();
+  }
+  void add(std::vector<uint8_t> &&piece) {
+    owned.push_back(std::move(piece));
+    add(ArrayRef<uint8_t>(owned.back()));
+  }
+  void align(uint64_t to) {
+    add(std::vector<uint8_t>(alignTo(size, to) - size));
+  }
+};
+
 class Writer {
 public:
   void run();
@@ -95,18 +166,73 @@ private:
   uint8_t *at(const InputCsect *c, uint32_t off);
   std::vector<uint16_t> relocInstructions();
   std::vector<uint8_t> makeLoader();
-  std::vector<uint8_t> makePEF();
+  void copyContents();
+  void makePEF(Pieces &pef);
   void setStack();
   void setMemoryPlan();
   void checkMemory();
   std::vector<uint8_t> makeDebugFile();
 
   std::vector<InputCsect *> code, data, toc, bss;
-  DenseMap<InputCsect *, InputCsect *> alias;  // merged TOC entries
+  DenseMap<InputCsect *, InputCsect *> alias; // merged TOC entries
   DenseMap<const ObjFile *, uint32_t> anchors; // each object's TOC address
-  std::vector<ImportSym *> glued;              // imports that need glue
-  DenseMap<ImportSym *, uint32_t> glueAddr;    // in the code section
-  DenseMap<ImportSym *, uint32_t> glueSlot;    // in the data section
+  std::vector<ImportSym *> glued;             // imports that need glue
+  DenseMap<ImportSym *, uint32_t> glueAddr;   // in the code section
+  DenseMap<ImportSym *, uint32_t> glueSlot;   // in the data section
+  // Thunks: for each group of code, the targets (a csect and an offset, or an
+  // import's glue) and the thunks' addresses.
+  using Dest = std::tuple<const void *, uint32_t>;
+  struct Group {
+    uint32_t end = 0; // the first csect index after the group
+    uint32_t base = 0;
+    std::map<Dest, uint32_t> index;
+    std::vector<std::pair<Target, uint32_t>> dests; // and the TOC slot
+  };
+  std::vector<Group> groups;
+  DenseMap<const InputCsect *, uint32_t> groupOf;
+
+  // A segment: its code, its thunks, and the slots of what it holds.
+  struct Segment {
+    std::vector<InputCsect *> code;
+    Group group;
+    struct Slot {
+      uint32_t data; // offset in the data section
+      Dest dest;
+    };
+    std::vector<Slot> funcs, others;
+    uint32_t stubs = 0; // the first stub, in the resident code
+    uint32_t table = 0; // offset of the table of slots
+    uint32_t size = 0;
+    uint32_t fileOffset = 0, fileSize = 0;
+    std::vector<uint8_t> img;
+  };
+  std::vector<Segment> segments;
+  // The segment of a csect, counted from 1. What is not here is resident.
+  DenseMap<const InputCsect *, uint32_t> segmentOf;
+  std::map<Dest, uint32_t> slotOf; // the slot that thunks to a function load
+  std::map<Dest, uint32_t> stubOf; // the stub of a function in a segment
+  uint32_t segmentTable = 0;       // in the data section
+  uint32_t ownSlots = 0;           // where the slots outside descriptors start
+  uint32_t segOf(const InputCsect *c) const { return segmentOf.lookup(c); }
+  uint32_t segOf(const Target &t) const {
+    return t.kind == Target::Csect ? segOf(t.csect) : 0;
+  }
+  Group &groupFor(const InputCsect *c) {
+    uint32_t s = segOf(c);
+    return s ? segments[s - 1].group : groups[groupOf.lookup(c)];
+  }
+  void assignSegments();
+  void placeSegments(uint64_t &pos);
+  void writeSegments();
+  void addSegments(Pieces &pef);
+  uint32_t destAddr(const Target &t) {
+    return t.kind == Target::Import ? glueAddr.lookup(t.import)
+                                    : t.csect->outAddr + t.offset;
+  }
+  static Dest destKey(const Target &t) {
+    return t.kind == Target::Import ? Dest(t.import, 0)
+                                    : Dest(t.csect, t.offset);
+  }
   uint32_t tocBase = 0; // where r2 points, in the data section
   uint32_t tocBias = 0;
   uint32_t dataInit = 0; // size of the data that the file holds
@@ -168,7 +294,7 @@ Target Writer::resolve(const ObjFile *f, uint32_t symIdx) {
       else
         error("undefined symbol: " + s->name + "\n>>> referenced by " +
               toString(f) +
-              (ctx.arg.importFile.empty()
+              (ctx.arg.importFiles.empty()
                    ? "\n>>> no import index was read: a function of Mac OS "
                      "needs --imports"
                    : ""));
@@ -236,10 +362,13 @@ void Writer::layout() {
     }
   }
 
+  if (ctx.arg.segmentSize)
+    assignSegments();
+
   // Give c the next address. Positions have 64 bits, to find a section that is
   // too large before anything is written.
   uint64_t pos = 0;
-  auto place = [&](InputCsect *c) {
+  auto put = [&](InputCsect *c) {
     pos = alignTo(pos, 1ull << c->alignLog2);
     c->outAddr = pos;
     pos += c->size;
@@ -252,15 +381,14 @@ void Writer::layout() {
     return true;
   };
   for (InputCsect *c : code)
-    place(c);
+    put(c);
   if (tooLarge("code"))
     return;
-  uint32_t glueBase = alignTo(pos, 4);
-
   pos = 0;
+
   for (InputCsect *c : data) {
     checkAlign(c);
-    place(c);
+    put(c);
   }
   if (tooLarge("data"))
     return;
@@ -272,7 +400,14 @@ void Writer::layout() {
   llvm::stable_sort(toc, [](const InputCsect *a, const InputCsect *b) {
     return a->isTOCAnchor() && !b->isTOCAnchor();
   });
-  for (InputCsect *c : toc) {
+  // Entries of the large code model (XMC_TE) go last: their offsets have 32
+  // bits, so they need not be near r2.
+  auto far =
+      std::stable_partition(toc.begin(), toc.end(), [](const InputCsect *c) {
+        return c->smc != XMC_TE;
+      });
+  std::vector<InputCsect *> farToc(far, toc.end());
+  for (InputCsect *c : ArrayRef<InputCsect *>(toc).drop_back(farToc.size())) {
     checkAlign(c);
     if (!c->isTOCAnchor())
       pos = alignTo(pos, 1ull << c->alignLog2);
@@ -283,8 +418,6 @@ void Writer::layout() {
     pos += c->size;
   }
   pos = alignTo(pos, 4);
-  for (auto [c, first] : alias)
-    c->outAddr = first->outAddr;
 
   // Glue and its TOC slot, for each imported function that the code calls.
   auto scan = [&](InputCsect *c) {
@@ -309,9 +442,81 @@ void Writer::layout() {
   for (size_t i = 0; i < glued.size(); ++i) {
     glueSlot[glued[i]] = pos;
     pos += 4;
-    glueAddr[glued[i]] = glueBase + sizeof(glue) * i;
+  }
+
+  // The code: groups, each with its thunks after it, and the glue. A new thunk
+  // moves the code after it, so repeat until no branch needs another one.
+  uint32_t glueBase = 0;
+  auto place = [&] {
+    uint32_t p = 0, i = 0;
+    for (Group &g : groups) {
+      for (; i < g.end; ++i) {
+        p = alignTo(p, 1u << code[i]->alignLog2);
+        code[i]->outAddr = p;
+        p += code[i]->size;
+      }
+      p = alignTo(p, 4);
+      g.base = p;
+      p += sizeof(thunk) * g.dests.size();
+    }
+    glueBase = p;
+    for (size_t i = 0; i < glued.size(); ++i)
+      glueAddr[glued[i]] = glueBase + sizeof(glue) * i;
+  };
+  uint32_t groupSize = 0;
+  groups.emplace_back();
+  for (size_t i = 0; i < code.size(); ++i) {
+    if (groupSize > thunkGroup) {
+      groups.emplace_back();
+      groupSize = 0;
+    }
+    groupSize += code[i]->size + (1u << code[i]->alignLog2);
+    groupOf[code[i]] = groups.size() - 1;
+    groups.back().end = i + 1;
+  }
+  place();
+  for (bool more = glueBase > (uint32_t)branchReach || !segments.empty();
+       more;) {
+    more = false;
+    for (InputCsect *c : code) {
+      Group &g = groups[groupOf[c]];
+      for (const xcoff::Reloc &r : c->relocs) {
+        if (r.type != R_BR && r.type != R_RBR)
+          continue;
+        Target t = resolve(c->file, r.symIdx);
+        if (t.kind == Target::Null ||
+            (t.kind == Target::Csect && !isCode(t.csect)))
+          continue;
+        int64_t d =
+            (int64_t)destAddr(t) - (c->outAddr + (r.vaddr - c->oldAddr));
+        if (std::abs(d) < branchReach && !segOf(t))
+          continue;
+        if (g.index.try_emplace(destKey(t), g.dests.size()).second) {
+          g.dests.push_back({t, 0});
+          more = true;
+        }
+      }
+    }
+    if (more)
+      place();
   }
   uint32_t codeSize = glueBase + sizeof(glue) * glued.size();
+  // The thunks of the segments, for every call that leaves one.
+  for (Segment &seg : segments)
+    for (InputCsect *c : seg.code)
+      for (const xcoff::Reloc &r : c->relocs) {
+        if (r.type != R_BR && r.type != R_RBR)
+          continue;
+        Target t = resolve(c->file, r.symIdx);
+        if (t.kind == Target::Null ||
+            (t.kind == Target::Csect && !isCode(t.csect)) ||
+            (t.kind == Target::Csect && segOf(t) == segOf(c) &&
+             !ctx.arg.segmentTrace))
+          continue;
+        if (seg.group.index.try_emplace(destKey(t), seg.group.dests.size())
+                .second)
+          seg.group.dests.push_back({t, 0});
+      }
 
   // The 16-bit TOC offsets are signed. When the TOC is larger than 32 KiB,
   // r2 points 32 KiB into it, so that the offsets reach 64 KiB of TOC.
@@ -321,12 +526,35 @@ void Writer::layout() {
   tocBias = tocSize > tocReach ? tocReach : 0;
   tocBase += tocBias;
 
+  for (InputCsect *c : farToc) {
+    c->outAddr = pos;
+    pos += c->size;
+  }
+  if (segments.empty()) {
+    for (Group &g : groups)
+      for (auto &d : g.dests) {
+        d.second = pos;
+        pos += 4;
+      }
+  } else {
+    placeSegments(pos);
+    for (Segment &seg : segments) {
+      seg.stubs = codeSize;
+      for (Segment::Slot &slot : seg.funcs) {
+        stubOf.try_emplace(slot.dest, codeSize);
+        codeSize += sizeof(stub);
+      }
+    }
+  }
+  for (auto [c, first] : alias)
+    c->outAddr = first->outAddr;
+
   if (tooLarge("data"))
     return;
   dataInit = pos;
   for (InputCsect *c : bss) {
     checkAlign(c);
-    place(c);
+    put(c);
   }
   if (tooLarge("data"))
     return;
@@ -336,17 +564,416 @@ void Writer::layout() {
   dataImg.assign(dataInit, 0);
 }
 
+// Choose the code that stays in memory, and pack the rest into segments.
+//
+// Resident is: what the routine that loads a segment uses; the C library and
+// the compiler's runtime (also interrupt-level code calls them); what
+// --resident names; read-only data; and a function that something other than a
+// descriptor or a branch refers to. The rest goes into segments in link order,
+// which keeps the functions of an object, and the objects of a library,
+// together, or in the order that --segment-order gives. That order matters: a
+// program uses a part of nearly every object, so in link order most segments
+// are needed soon. A program linked with --segment-trace, in which every call
+// goes through a slot, writes the functions that it uses in the order of their
+// first call.
+void Writer::assignSegments() {
+  DenseSet<const InputCsect *> resident;
+  std::vector<GlobPattern> globs;
+  std::vector<std::string> patterns = {"*libc.a*",
+                                       "*libmacos.a*",
+                                       "*libmacrt.a*",
+                                       "*libunwind*",
+                                       "*libmacconsole.a*",
+                                       "*libmactask.a*",
+                                       "*libcompiler_builtins*"};
+  llvm::append_range(patterns, ctx.arg.residentGlobs);
+  for (const std::string &g : patterns) {
+    Expected<GlobPattern> pat = GlobPattern::create(saver().save(g));
+    if (!pat) {
+      error("--resident " + g + ": " + toString(pat.takeError()));
+      return;
+    }
+    globs.push_back(std::move(*pat));
+  }
+  auto matches = [&](StringRef name) {
+    return llvm::any_of(globs,
+                        [&](const GlobPattern &g) { return g.match(name); });
+  };
+  DenseMap<const ObjFile *, bool> fileResident;
+  for (InputCsect *c : code) {
+    if (!c->file) {
+      resident.insert(c);
+      continue;
+    }
+    auto [it, isNew] = fileResident.try_emplace(c->file, false);
+    if (isNew)
+      it->second = matches(c->file->archiveName) || matches(toString(c->file));
+    if (it->second || matches(c->name))
+      resident.insert(c);
+  }
+
+  // What the loading of a segment reaches.
+  std::vector<const InputCsect *> work;
+  DenseSet<const InputCsect *> seen;
+  auto reach = [&](const InputCsect *c) {
+    if (c && c->live && seen.insert(c).second)
+      work.push_back(c);
+  };
+  reach(xcoff::symtabFind(segmentFaultName)->csect);
+  if (!ctx.arg.entry.empty()) {
+    // Not what the entry point reaches: that is the program.
+    const InputCsect *e = xcoff::symtabFind(ctx.arg.entry)->csect;
+    for (const xcoff::Reloc &r : e->relocs) {
+      Target t = resolve(e->file, r.symIdx);
+      if (t.kind == Target::Csect)
+        resident.insert(t.csect);
+    }
+  }
+  while (!work.empty()) {
+    const InputCsect *c = work.back();
+    work.pop_back();
+    resident.insert(c);
+    for (const xcoff::Reloc &r : c->relocs) {
+      const SymRef &ref = c->file->syms[r.symIdx];
+      if (!ref.sym)
+        reach(ref.csect);
+      else if (ref.sym->kind == Symbol::Defined)
+        reach(ref.sym->csect);
+    }
+  }
+  for (const std::string &name : ctx.arg.exportNames) {
+    const InputCsect *c = xcoff::symtabFind(name)->csect;
+    if (isCode(c))
+      resident.insert(c);
+  }
+
+  // A jump table is read-only data that holds differences between its own
+  // address and one function's: it goes where the function goes. Any other
+  // difference, and a pointer that is not in a descriptor, makes a function
+  // resident.
+  DenseMap<const InputCsect *, const InputCsect *> tableOwner;
+  auto movable = [&](const InputCsect *c) {
+    return isCode(c) && c->smc == XMC_PR && !resident.count(c);
+  };
+  for (ObjFile *f : xcoff::ctx.objects)
+    for (InputCsect *c : f->csects) {
+      if (!c->live || c->out == OutKind::Bss)
+        continue;
+      DenseSet<uint32_t> negs;
+      for (const xcoff::Reloc &r : c->relocs)
+        if (r.type == R_NEG)
+          negs.insert(r.vaddr);
+      const InputCsect *owner = nullptr;
+      bool several = false;
+      for (const xcoff::Reloc &r : c->relocs) {
+        if (r.type != R_POS && r.type != R_NEG)
+          continue;
+        const SymRef &ref = f->syms[r.symIdx];
+        const InputCsect *t =
+            !ref.sym
+                ? ref.csect
+                : (ref.sym->kind == Symbol::Defined ? ref.sym->csect : nullptr);
+        if (!t || t == c || !isCode(t))
+          continue;
+        if (!negs.count(r.vaddr)) {
+          if (c->smc != XMC_DS && movable(t))
+            resident.insert(t);
+          continue;
+        }
+        if (c->smc != XMC_RO || !isCode(c) || t->smc != XMC_PR ||
+            (owner && owner != t))
+          several = true;
+        if (several) {
+          resident.insert(t);
+          if (owner)
+            resident.insert(owner);
+        }
+        owner = t;
+      }
+      if (owner && !several)
+        tableOwner[c] = owner;
+    }
+
+  // Pack. A function that is larger than a segment gets one of its own.
+  std::vector<InputCsect *> stay;
+  DenseMap<const InputCsect *, std::vector<InputCsect *>> tables;
+  for (InputCsect *c : code) {
+    auto it = tableOwner.find(c);
+    if (it != tableOwner.end() && movable(it->second))
+      tables[it->second].push_back(c);
+    else if (!movable(c))
+      stay.push_back(c);
+  }
+  // --segment-order: the functions that the file names come first, in its
+  // order, and all others after them, in segments of their own.
+  std::vector<InputCsect *> order;
+  size_t named = 0;
+  if (!ctx.arg.segmentOrder.empty()) {
+    auto mbOrErr = MemoryBuffer::getFile(ctx.arg.segmentOrder, /*IsText=*/true);
+    if (auto ec = mbOrErr.getError()) {
+      error("cannot open " + ctx.arg.segmentOrder + ": " + ec.message());
+      return;
+    }
+    DenseMap<CachedHashStringRef, uint32_t> rank;
+    for (StringRef line : args::getLines((*mbOrErr)->getMemBufferRef()))
+      rank.try_emplace(CachedHashStringRef(line), rank.size());
+    std::vector<std::pair<uint32_t, InputCsect *>> hot;
+    std::vector<InputCsect *> cold;
+    for (InputCsect *c : code) {
+      if (!movable(c))
+        continue;
+      auto it = rank.find(CachedHashStringRef(c->name));
+      if (it == rank.end())
+        cold.push_back(c);
+      else
+        hot.push_back({it->second, c});
+    }
+    llvm::stable_sort(hot, llvm::less_first());
+    for (auto &[r, c] : hot)
+      order.push_back(c);
+    named = order.size();
+    llvm::append_range(order, cold);
+  } else {
+    llvm::copy_if(code, std::back_inserter(order), movable);
+  }
+
+  uint32_t fill = 0;
+  for (size_t i = 0; i < order.size(); ++i) {
+    InputCsect *c = order[i];
+    std::vector<InputCsect *> unit = {c};
+    if (auto it = tables.find(c); it != tables.end())
+      llvm::append_range(unit, it->second);
+    uint32_t size = 0;
+    for (InputCsect *u : unit)
+      size += alignTo(u->size, 1u << u->alignLog2);
+    if (segments.empty() || fill + size > ctx.arg.segmentSize ||
+        (i == named && i > 0)) {
+      segments.emplace_back();
+      fill = 0;
+    }
+    fill += size;
+    for (InputCsect *u : unit) {
+      segments.back().code.push_back(u);
+      segmentOf[u] = segments.size();
+    }
+  }
+  if (segments.size() > 32767)
+    error("--segment-size: more than 32767 segments");
+  code = std::move(stay);
+}
+
+// Give each function that is called from outside its segment, or that has a
+// descriptor, its slot, and lay the segments out. pos is the end of the data
+// so far.
+void Writer::placeSegments(uint64_t &pos) {
+  // The descriptors, and the TOC entries of jump tables.
+  for (std::vector<InputCsect *> *list : {&data, &toc})
+    for (InputCsect *c : *list) {
+      if (alias.count(c))
+        continue;
+      for (const xcoff::Reloc &r : c->relocs) {
+        if (r.type != R_POS || r.bitLength() != 32)
+          continue;
+        Target t = resolve(c->file, r.symIdx);
+        uint32_t s = segOf(t);
+        if (!s)
+          continue;
+        uint32_t off = r.vaddr - c->oldAddr;
+        Dest dest(t.csect, t.offset + read32be(c->data.data() + off) -
+                               c->file->syms[r.symIdx].value);
+        uint32_t slot = c->outAddr + off;
+        if (t.csect->smc != XMC_PR) {
+          segments[s - 1].others.push_back({slot, dest});
+          continue;
+        }
+        segments[s - 1].funcs.push_back({slot, dest});
+        slotOf.try_emplace(dest, slot);
+      }
+    }
+
+  // The words for the thunks: one for each target, unless it is a function
+  // whose descriptor serves.
+  ownSlots = pos;
+  auto slots = [&](Group &g) {
+    for (auto &[t, slot] : g.dests) {
+      Dest key = destKey(t);
+      auto [it, isNew] = slotOf.try_emplace(key, pos);
+      if (isNew) {
+        pos += 4;
+        if (uint32_t s = segOf(t))
+          segments[s - 1].funcs.push_back({it->second, key});
+      }
+      slot = it->second;
+    }
+  };
+  for (Group &g : groups)
+    slots(g);
+  for (Segment &seg : segments)
+    slots(seg.group);
+  segmentTable = pos;
+  pos += segmentEntry * segments.size();
+
+  for (Segment &seg : segments) {
+    uint32_t p = segmentHeader;
+    for (InputCsect *c : seg.code) {
+      p = alignTo(p, 1u << c->alignLog2);
+      c->outAddr = p;
+      p += c->size;
+    }
+    p = alignTo(p, 4);
+    seg.group.base = p;
+    p += sizeof(thunk) * seg.group.dests.size();
+    seg.table = p;
+    p += 8 * (seg.funcs.size() + seg.others.size());
+    seg.size = p;
+    seg.img.assign(p, 0);
+  }
+}
+
+// Write the thunks, the stubs, the slots and the tables.
+void Writer::writeSegments() {
+  auto thunks = [&](const Group &g, uint8_t *img) {
+    for (size_t n = 0; n < g.dests.size(); ++n) {
+      uint32_t v = g.dests[n].second - tocBase;
+      uint8_t *p = img + g.base + sizeof(thunk) * n;
+      write32be(p, thunk[0] | ((v + 0x8000) >> 16 & 0xffff));
+      write32be(p + 4, thunk[1] | (v & 0xffff));
+      write32be(p + 8, thunk[2]);
+      write32be(p + 12, thunk[3]);
+    }
+  };
+  for (const Group &g : groups)
+    thunks(g, codeImg.data());
+  for (Segment &seg : segments)
+    thunks(seg.group, seg.img.data());
+  // The slots that are not in descriptors; applyRelocs writes the others.
+  auto fill = [&](const Group &g) {
+    for (const auto &[t, slot] : g.dests) {
+      if (slot < ownSlots)
+        continue;
+      write32be(&dataImg[slot], segOf(t) ? stubOf.at(destKey(t)) : destAddr(t));
+      fixups[slot] = {Fixup::Code};
+    }
+  };
+  for (const Group &g : groups)
+    fill(g);
+  for (Segment &seg : segments)
+    fill(seg.group);
+
+  Symbol *fault = xcoff::symtabFind(("." + segmentFaultName).str());
+  if (!fault || fault->kind != Symbol::Defined || !fault->csect->live) {
+    error("--segment-size: ." + segmentFaultName + " is not defined");
+    return;
+  }
+  uint32_t faultAddr = fault->csect->outAddr + fault->offset;
+  for (size_t i = 0; i < segments.size(); ++i) {
+    Segment &seg = segments[i];
+    uint8_t *h = seg.img.data();
+    write32be(h, segmentMagic);
+    write32be(h + 4, seg.funcs.size());
+    write32be(h + 8, seg.others.size());
+    write32be(h + 12, seg.table);
+    uint8_t *q = h + seg.table;
+    uint32_t at = seg.stubs;
+    auto entry = [&](const Segment::Slot &slot) {
+      auto *c = static_cast<const InputCsect *>(std::get<0>(slot.dest));
+      write32be(q, slot.data);
+      write32be(q + 4, c->outAddr + std::get<1>(slot.dest));
+      q += 8;
+    };
+    for (const Segment::Slot &slot : seg.funcs) {
+      entry(slot);
+      uint32_t v = slot.data - tocBase;
+      uint8_t *p = &codeImg[at];
+      write32be(p, stub[0] | ((v + 0x8000) >> 16 & 0xffff));
+      write32be(p + 4, stub[1] | (v & 0xffff));
+      write32be(p + 8, stub[2] | i);
+      int64_t disp = (int64_t)faultAddr - (at + 12);
+      if (!isInt<26>(disp)) {
+        error("--segment-size: the resident code is larger than 32 MiB");
+        return;
+      }
+      write32be(p + 12, stub[3] | (disp & 0x03fffffc));
+      at += sizeof(stub);
+    }
+    for (const Segment::Slot &slot : seg.others)
+      entry(slot);
+    uint32_t e = segmentTable + segmentEntry * i;
+    write32be(&dataImg[e + 8], seg.stubs);
+    fixups[e + 8] = {Fixup::Code};
+  }
+
+  // The C library's structure: its magic number, the number of segments, their
+  // table, and the start of the data section.
+  Symbol *config = xcoff::symtabFind(segmentConfigName);
+  uint32_t at = config->csect->outAddr + config->offset;
+  if (config->csect->out != OutKind::Data || at + 16 > dataImg.size() ||
+      read32be(&dataImg[at]) != segmentMagic) {
+    error(segmentConfigName + " does not start with its magic number");
+    return;
+  }
+  write32be(&dataImg[at + 4],
+            segments.size() | (ctx.arg.segmentTrace ? 0x80000000u : 0));
+  write32be(&dataImg[at + 8], segmentTable);
+  fixups[at + 8] = {Fixup::Data};
+  write32be(&dataImg[at + 12], 0);
+  fixups[at + 12] = {Fixup::Data};
+}
+
+// Put the segments after the program's container, and their places into its
+// data section, which is not compressed. (pef refers to dataImg.)
+void Writer::addSegments(Pieces &pef) {
+  for (size_t i = 0; i < segments.size(); ++i) {
+    Segment &seg = segments[i];
+    pef.align(4096);
+    seg.fileOffset = pef.size;
+    // A container with a code section and an empty loader section, whose main
+    // symbol is the start of the code.
+    constexpr uint32_t loaderOff = 40 + 2 * 28;
+    constexpr uint32_t codeOff = alignTo<16>(loaderOff + 60);
+    std::vector<uint8_t> h(codeOff);
+    memcpy(&h[0], "Joy!peffpwpc", 12);
+    write32be(&h[12], 1);
+    write16be(&h[32], 2);
+    write16be(&h[34], 1);
+    auto section = [&](uint8_t *p, uint32_t size, uint32_t off, uint8_t kind) {
+      write32be(p, -1);
+      write32be(p + 8, size);
+      write32be(p + 12, size);
+      write32be(p + 16, size);
+      write32be(p + 20, off);
+      p[24] = kind;
+      p[25] = 4; // shared globally
+      p[26] = 4; // aligned to 16 bytes
+    };
+    section(&h[40], seg.size, codeOff, 0);
+    section(&h[68], 60, loaderOff, 4);
+    uint8_t *l = &h[loaderOff];
+    write32be(l + 8, -1);
+    write32be(l + 16, -1);
+    for (unsigned o : {36, 40, 44})
+      write32be(l + o, 56);
+    pef.add(std::move(h));
+    pef.add(seg.img);
+    seg.fileSize = pef.size - seg.fileOffset;
+    uint8_t *e = &dataImg[segmentTable + segmentEntry * i];
+    write32be(e, seg.fileOffset);
+    write32be(e + 4, seg.fileSize);
+  }
+}
+
 // Each object has its own TOC entry for each symbol that it uses. Entries
 // that hold the same word are merged into one, as the AIX binder does.
 void Writer::mergeTOC() {
   // What the word is: the kind of target, the target, the offset in it and
   // the addend.
-  using Key = std::tuple<int, const void *, uint32_t, uint32_t>;
+  using Key = std::tuple<int, const void *, uint32_t, uint32_t, bool>;
   std::map<Key, InputCsect *> firstOf;
   std::vector<InputCsect *> kept;
   for (InputCsect *c : toc) {
-    bool plain = c->smc == XMC_TC && c->size == 4 && c->relocs.size() == 1 &&
-                 c->relocs[0].type == R_POS && c->relocs[0].bitLength() == 32 &&
+    bool plain = (c->smc == XMC_TC || c->smc == XMC_TE) && c->size == 4 &&
+                 c->relocs.size() == 1 && c->relocs[0].type == R_POS &&
+                 c->relocs[0].bitLength() == 32 &&
                  c->relocs[0].vaddr == c->oldAddr && c->data.size() == 4;
     if (!plain) {
       kept.push_back(c);
@@ -357,11 +984,11 @@ void Writer::mergeTOC() {
     uint32_t addend = read32be(c->data.data()) - c->file->syms[r.symIdx].value;
     Key key;
     if (t.kind == Target::Csect)
-      key = {0, t.csect, t.offset, addend};
+      key = {0, t.csect, t.offset, addend, c->smc == XMC_TE};
     else if (t.kind == Target::Import)
-      key = {1, t.import, t.code, addend};
+      key = {1, t.import, t.code, addend, c->smc == XMC_TE};
     else
-      key = {2, nullptr, 0, addend};
+      key = {2, nullptr, 0, addend, c->smc == XMC_TE};
     auto [it, inserted] = firstOf.try_emplace(key, c);
     if (inserted)
       kept.push_back(c);
@@ -372,6 +999,8 @@ void Writer::mergeTOC() {
 }
 
 uint8_t *Writer::at(const InputCsect *c, uint32_t off) {
+  if (uint32_t s = segOf(c))
+    return segments[s - 1].img.data() + c->outAddr + off;
   return (isCode(c) ? codeImg.data() : dataImg.data()) + c->outAddr + off;
 }
 
@@ -420,7 +1049,7 @@ void Writer::applyRelocs(InputCsect *c) {
               "the program");
         continue;
       }
-      if (isCode(t.csect) != isCode(n.csect)) {
+      if (isCode(t.csect) != isCode(n.csect) || segOf(t) != segOf(n)) {
         error(where(c, off) + ": difference of symbols in two sections");
         continue;
       }
@@ -462,7 +1091,20 @@ void Writer::applyRelocs(InputCsect *c) {
       }
       // The word holds S + A, with S the symbol's value in this object's
       // symbol table (also for a symbol it only refers to): keep A.
-      write32be(p, address(t) + read32be(p) - symValue);
+      uint32_t addend = read32be(p) - symValue;
+      if (segOf(t)) {
+        // The address of the function's stub, until its segment is in memory.
+        // A jump table, which only a function of the segment uses, has none.
+        auto it = stubOf.find(Dest(t.csect, t.offset + addend));
+        if (it == stubOf.end()) {
+          write32be(p, 0);
+          continue;
+        }
+        write32be(p, it->second);
+        fixups[slot] = {Fixup::Code};
+        continue;
+      }
+      write32be(p, address(t) + addend);
       fixups[slot] = {isCode(t.csect) ? Fixup::Code : Fixup::Data};
       continue;
     }
@@ -491,11 +1133,25 @@ void Writer::applyRelocs(InputCsect *c) {
       write16be(p, v);
       continue;
     }
+    case R_TOCU:
+    case R_TOCL: {
+      if (bits != 16)
+        break;
+      if (t.kind != Target::Csect || isCode(t.csect) ||
+          t.csect->out == OutKind::Bss) {
+        error(where(c, off) + ": TOC reference to a symbol outside the TOC");
+        continue;
+      }
+      int64_t v = (int64_t)t.csect->outAddr + t.offset - tocBase;
+      write16be(p, r.type == R_TOCU ? (v + 0x8000) >> 16 : v);
+      continue;
+    }
     case R_BR:
     case R_RBR: {
       if (bits != 26)
         break;
       uint32_t dest;
+      int64_t addend = 0;
       if (t.kind == Target::Import) {
         dest = glueAddr.lookup(t.import);
         if (!(read32be(p) & 1)) {
@@ -534,9 +1190,24 @@ void Writer::applyRelocs(InputCsect *c) {
         // object is an addend.
         int64_t old = (int64_t)symValue - r.vaddr;
         if (isInt<26>(old))
-          dest += SignExtend64<26>((read32be(p) & 0x03fffffc) - old);
+          addend = SignExtend64<26>((read32be(p) & 0x03fffffc) - old);
+        dest += addend;
       }
       int64_t disp = (int64_t)dest - (c->outAddr + off);
+      if (std::abs(disp) >= branchReach || segOf(t) != segOf(c) ||
+          (segOf(t) && ctx.arg.segmentTrace)) {
+        const Group &g = groupFor(c);
+        auto it = g.index.find(destKey(t));
+        if (it != g.index.end()) {
+          if (addend) {
+            error(where(c, off) + ": branch to an offset from a function that "
+                                  "it does not reach directly");
+            continue;
+          }
+          disp =
+              (int64_t)g.base + sizeof(thunk) * it->second - (c->outAddr + off);
+        }
+      }
       if (!isInt<26>(disp)) {
         error(where(c, off) + ": branch out of range");
         continue;
@@ -604,6 +1275,14 @@ std::vector<uint16_t> Writer::relocInstructions() {
   return out;
 }
 
+// The hash word of an exported name: its length, and a hash of its letters.
+static uint32_t exportHash(StringRef name) {
+  int32_t h = 0;
+  for (uint8_t c : name)
+    h = ((int32_t)((uint32_t)h << 1) - (h >> 16)) ^ c;
+  return (uint32_t)name.size() << 16 | ((h ^ (h >> 16)) & 0xffff);
+}
+
 std::vector<uint8_t> Writer::makeLoader() {
   // PEF wants the imported symbols grouped by library. Number them so.
   std::vector<StringRef> libs;
@@ -645,6 +1324,10 @@ std::vector<uint8_t> Writer::makeLoader() {
     symWords.push_back(cls << 24 | addString(s->name));
   }
 
+  StringMap<uint32_t> exportStrings;
+  for (const std::string &name : ctx.arg.exportNames)
+    exportStrings[name] = addString(name);
+
   std::vector<uint16_t> relocs = relocInstructions();
 
   uint32_t libsOff = 56;
@@ -654,12 +1337,43 @@ std::vector<uint8_t> Writer::makeLoader() {
   uint32_t stringsOff = relOff + 2 * relocs.size();
   uint32_t hashOff = alignTo(stringsOff + strings.size(), 4);
 
-  // One empty hash bucket follows: the program exports nothing.
-  std::vector<uint8_t> l(hashOff + 4);
+  // The export hash table, the hash words and the exported symbols follow. A
+  // program that exports nothing has one empty hash bucket.
+  struct Export {
+    uint32_t hash, bucket, nameOff;
+    uint8_t cls;
+    uint32_t value;
+    uint16_t section;
+  };
+  std::vector<Export> exports;
+  uint32_t power = 0;
+  while (power < 16 && (ctx.arg.exportNames.size() >> power) > 4)
+    ++power;
+  for (const std::string &name : ctx.arg.exportNames) {
+    Symbol *s = xcoff::symtabFind(name);
+    uint32_t h = exportHash(name);
+    exports.push_back(
+        {h, (h ^ (h >> power)) & ((1u << power) - 1), exportStrings[name],
+         (uint8_t)(isCode(s->csect)                 ? 0
+                   : s->csect->smc == XCOFF::XMC_DS ? 2
+                                                    : 1),
+         s->csect->outAddr + s->offset, (uint16_t)(isCode(s->csect) ? 0 : 1)});
+  }
+  llvm::stable_sort(exports, [](const Export &a, const Export &b) {
+    return a.bucket < b.bucket;
+  });
+  uint32_t keysOff = hashOff + (4u << power);
+  uint32_t expOff = keysOff + 4 * exports.size();
+
+  std::vector<uint8_t> l(expOff + 10 * exports.size());
   uint8_t *p = l.data();
-  Symbol *entry = xcoff::symtabFind(ctx.arg.entry);
-  write32be(p + 0, 1); // the main symbol is in the data section
-  write32be(p + 4, entry->csect->outAddr + entry->offset);
+  if (ctx.arg.entry.empty()) {
+    write32be(p + 0, -1); // no main symbol
+  } else {
+    Symbol *entry = xcoff::symtabFind(ctx.arg.entry);
+    write32be(p + 0, 1); // the main symbol is in the data section
+    write32be(p + 4, entry->csect->outAddr + entry->offset);
+  }
   write32be(p + 8, -1);  // no initialization function
   write32be(p + 16, -1); // no termination function
   write32be(p + 24, libs.size());
@@ -668,6 +1382,23 @@ std::vector<uint8_t> Writer::makeLoader() {
   write32be(p + 36, relOff);
   write32be(p + 40, stringsOff);
   write32be(p + 44, hashOff);
+  write32be(p + 48, power);
+  write32be(p + 52, exports.size());
+  for (uint32_t b = 0, i = 0; b < (1u << power); ++b) {
+    uint32_t first = i;
+    while (i < exports.size() && exports[i].bucket == b)
+      ++i;
+    write32be(p + hashOff + 4 * b,
+              (i - first) << 18 | (i == first ? 0 : first));
+  }
+  for (size_t i = 0; i < exports.size(); ++i) {
+    const Export &e = exports[i];
+    write32be(p + keysOff + 4 * i, e.hash);
+    uint8_t *q = p + expOff + 10 * i;
+    write32be(q, (uint32_t)e.cls << 24 | e.nameOff);
+    write32be(q + 4, e.value);
+    write16be(q + 8, e.section);
+  }
   for (size_t i = 0; i < libs.size(); ++i) {
     uint8_t *e = p + libsOff + 24 * i;
     write32be(e + 0, libNames[i]);
@@ -688,7 +1419,7 @@ std::vector<uint8_t> Writer::makeLoader() {
   return l;
 }
 
-std::vector<uint8_t> Writer::makePEF() {
+void Writer::makePEF(Pieces &pef) {
   std::vector<uint8_t> loader = makeLoader();
   struct Section {
     ArrayRef<uint8_t> body;
@@ -700,16 +1431,17 @@ std::vector<uint8_t> Writer::makePEF() {
       {dataImg, dataSize, 1, 1},                 // data, one per process
       {loader, (uint32_t)loader.size(), 4, 4},
   };
-  std::vector<uint8_t> out(40 + 28 * std::size(sections));
+  uint32_t size = alignTo(40 + 28 * std::size(sections), 16);
+  std::vector<uint8_t> out(size);
   memcpy(&out[0], "Joy!peffpwpc", 12);
   write32be(&out[12], 1); // format version
   write16be(&out[32], std::size(sections));
   write16be(&out[34], 2); // sections that the loader instantiates
   for (size_t i = 0; i < std::size(sections); ++i) {
     const Section &s = sections[i];
-    out.resize(alignTo(out.size(), 16));
-    uint32_t off = out.size();
-    out.insert(out.end(), s.body.begin(), s.body.end());
+    size = alignTo(size, 16);
+    uint32_t off = size;
+    size += s.body.size();
     uint8_t *h = &out[40 + 28 * i];
     write32be(h + 0, -1); // no name
     write32be(h + 8, s.total);
@@ -720,7 +1452,12 @@ std::vector<uint8_t> Writer::makePEF() {
     h[25] = s.share;
     h[26] = 4; // aligned to 16 bytes
   }
-  return out;
+  pef.add(std::move(out));
+  pef.add(codeImg);
+  pef.align(16);
+  pef.add(dataImg);
+  pef.align(16);
+  pef.add(std::move(loader));
 }
 
 // Write --stack and --stack-paint into the C library's __mac_stack_config
@@ -790,7 +1527,8 @@ void Writer::setMemoryPlan() {
 // cannot hold the data section. That it also holds the stack and the least
 // heap is an error for a program that says how it uses the partition (the
 // options for that, or the C library's structures), and else a warning. The
-// code is loaded outside the partition.
+// code is loaded outside the partition with virtual memory, else it enlarges
+// the partition.
 void Writer::checkMemory() {
   const Config &c = ctx.arg;
   if (c.sizeKB == 0) {
@@ -1050,16 +1788,83 @@ std::vector<uint8_t> Writer::makeDebugFile() {
   return out;
 }
 
-void writeFile(StringRef path, ArrayRef<uint8_t> bytes) {
-  Expected<std::unique_ptr<FileOutputBuffer>> bufOr =
-      FileOutputBuffer::create(path, bytes.size());
-  if (!bufOr) {
-    error("cannot open " + path + ": " + toString(bufOr.takeError()));
+void writeFile(StringRef path, const Pieces &file) {
+  std::error_code ec;
+  raw_fd_ostream os(path, ec, sys::fs::OF_None);
+  if (ec) {
+    error("cannot open " + path + ": " + ec.message());
     return;
   }
-  memcpy((*bufOr)->getBufferStart(), bytes.data(), bytes.size());
-  if (Error e = (*bufOr)->commit())
-    error("cannot write " + path + ": " + toString(std::move(e)));
+  for (ArrayRef<uint8_t> piece : file.list)
+    os.write(reinterpret_cast<const char *>(piece.data()), piece.size());
+  os.close();
+  if (os.has_error()) {
+    error("cannot write " + path + ": " + os.error().message());
+    os.clear_error();
+    // Not half a program.
+    if (sys::fs::is_regular_file(path))
+      sys::fs::remove(path);
+  }
+}
+
+// Copy the csects to their places in the program. The code comes from the
+// files, one object at a time, when it is not in memory.
+void Writer::copyContents() {
+  std::vector<std::tuple<StringRef, uint64_t, ObjFile *>> files;
+  for (ObjFile *f : xcoff::ctx.objects) {
+    bool left = false;
+    for (InputCsect *c : f->csects) {
+      if (!c->live || c->out == OutKind::Bss || alias.count(c))
+        continue;
+      if (!c->data.empty())
+        memcpy(at(c, 0), c->data.data(), c->size);
+      left |= c->dataOffset != 0;
+    }
+    if (left) {
+      auto [path, start] = ctx.textOf.lookup(f);
+      files.emplace_back(path, start, f);
+    }
+  }
+  // Each file is opened once, and read from its start to its end.
+  llvm::sort(files, [](const auto &a, const auto &b) {
+    return std::tie(std::get<0>(a), std::get<1>(a)) <
+           std::tie(std::get<0>(b), std::get<1>(b));
+  });
+  std::vector<uint8_t> buf;
+  for (size_t i = 0; i < files.size();) {
+    StringRef path = std::get<0>(files[i]);
+    Expected<sys::fs::file_t> fd = sys::fs::openNativeFileForRead(path);
+    if (!fd) {
+      error("cannot open " + path + ": " + toString(fd.takeError()));
+      return;
+    }
+    for (; i < files.size() && std::get<0>(files[i]) == path; ++i) {
+      uint64_t start = std::get<1>(files[i]);
+      ObjFile *f = std::get<2>(files[i]);
+      uint32_t from = UINT32_MAX, to = 0;
+      auto each = [&](auto fn) {
+        for (InputCsect *c : f->csects)
+          if (c->live && c->dataOffset && !alias.count(c))
+            fn(c);
+      };
+      each([&](InputCsect *c) {
+        from = std::min(from, c->dataOffset);
+        to = std::max(to, c->dataOffset + c->size);
+      });
+      if (buf.size() < to - from)
+        buf.resize(to - from);
+      if (!readAt(*fd, buf.data(), to - from, start + from)) {
+        error("cannot read " + toString(f));
+        break;
+      }
+      each([&](InputCsect *c) {
+        memcpy(at(c, 0), &buf[c->dataOffset - from], c->size);
+      });
+    }
+    (void)sys::fs::closeFile(*fd);
+    if (errorCount())
+      return;
+  }
 }
 
 void Writer::run() {
@@ -1067,10 +1872,9 @@ void Writer::run() {
   if (errorCount())
     return;
 
-  for (std::vector<InputCsect *> *list : {&code, &data, &toc})
-    for (InputCsect *c : *list)
-      if (!c->data.empty())
-        memcpy(at(c, 0), c->data.data(), c->size);
+  copyContents();
+  if (errorCount())
+    return;
 
   // The linker's entries of the constructor and destructor tables:
   // pointers to descriptors.
@@ -1083,6 +1887,20 @@ void Writer::run() {
     }
   }
 
+  // The thunks, and the words that hold their targets.
+  if (!segments.empty())
+    writeSegments();
+  for (const Group &g : groups)
+    for (size_t n = 0; n < g.dests.size() && segments.empty(); ++n) {
+      uint32_t slot = g.dests[n].second, v = slot - tocBase;
+      uint8_t *p = codeImg.data() + g.base + sizeof(thunk) * n;
+      write32be(p, thunk[0] | ((v + 0x8000) >> 16 & 0xffff));
+      write32be(p + 4, thunk[1] | (v & 0xffff));
+      write32be(p + 8, thunk[2]);
+      write32be(p + 12, thunk[3]);
+      write32be(dataImg.data() + slot, destAddr(g.dests[n].first));
+      fixups[slot] = {Fixup::Code};
+    }
   for (ImportSym *s : glued) {
     uint32_t slot = glueSlot[s];
     fixups[slot] = {Fixup::Import, s};
@@ -1105,26 +1923,42 @@ void Writer::run() {
   setMemoryPlan();
   if (errorCount())
     return;
-  checkMemory();
+  if (!ctx.arg.shared)
+    checkMemory();
   if (errorCount())
     return;
 
-  std::vector<uint8_t> pef = makePEF();
+  Pieces pef;
+  makePEF(pef);
   if (errorCount())
     return;
 
   const Config &c = ctx.arg;
-  std::vector<uint8_t> macFile;
-  if (!c.outputFile.empty()) {
+  Pieces file;
+  uint32_t mainSize = 0;
+  if (!segments.empty()) {
+    mainSize = pef.size;
+    addSegments(pef);
+  }
+  // A library is a bare PEF container: it has no partition of its own.
+  if (!c.outputFile.empty() && !c.shared) {
     Resource resources[] = {
-        {"cfrg", 0, makeCfrg(c.name, c.stack)},
+        {"cfrg", 0,
+         makeCfrg(c.fragmentName.empty() ? c.name : c.fragmentName, c.stack,
+                  mainSize)},
         {"SIZE", -1,
          makeSize(c.sizeKB, c.minSizeKB.value_or(c.sizeKB), c.backgroundOnly)},
     };
-    macFile = makeMacBinary(c.name, c.type, c.creator, pef,
-                            makeResourceFork(resources));
+    std::vector<uint8_t> fork = makeResourceFork(resources);
+    file.add(
+        makeMacBinaryHeader(c.name, c.type, c.creator, pef.size, fork.size()));
     if (errorCount())
       return;
+    for (ArrayRef<uint8_t> piece : pef.list)
+      file.add(piece);
+    file.align(128);
+    file.add(std::move(fork));
+    file.align(128);
   }
 
   // The program comes last: when another output fails, there is none.
@@ -1132,7 +1966,9 @@ void Writer::run() {
     std::vector<uint8_t> debug = makeDebugFile();
     if (errorCount())
       return;
-    writeFile(c.debugFile, debug);
+    Pieces symbols;
+    symbols.add(std::move(debug));
+    writeFile(c.debugFile, symbols);
   }
 
   if (!c.mapFile.empty()) {
@@ -1149,6 +1985,8 @@ void Writer::run() {
            << toString(cs->file) << '\n';
     };
     list("code", code);
+    for (size_t i = 0; i < segments.size(); ++i)
+      list("seg" + std::to_string(i + 1), segments[i].code);
     list("data", data);
     list("toc", toc);
     list("bss", bss);
@@ -1162,7 +2000,7 @@ void Writer::run() {
   if (!c.pefFile.empty())
     writeFile(c.pefFile, pef);
   if (!c.outputFile.empty() && !errorCount())
-    writeFile(c.outputFile, macFile);
+    writeFile(c.outputFile, c.shared ? pef : file);
   if (errorCount())
     return;
 
@@ -1174,6 +2012,13 @@ void Writer::run() {
     message("code " + Twine(codeImg.size()) + ", data " + Twine(dataSize) +
             ", " + Twine(ctx.used.size()) + " imports from " +
             (libs.empty() ? "nothing" : join(libs, ", ")));
+    if (!segments.empty()) {
+      uint64_t total = 0;
+      for (const Segment &seg : segments)
+        total += seg.size;
+      message("segments " + Twine(segments.size()) + ", " + Twine(total) +
+              " bytes; resident code " + Twine(codeImg.size()));
+    }
   }
 }
 } // namespace

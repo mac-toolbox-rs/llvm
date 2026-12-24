@@ -133,7 +133,7 @@ std::string fourCC(StringRef s) {
   return r;
 }
 
-std::vector<uint8_t> makeCfrg(StringRef name, uint32_t stack) {
+std::vector<uint8_t> makeCfrg(StringRef name, uint32_t stack, uint32_t length) {
   name = name.substr(0, 255);
   std::vector<uint8_t> v;
   // The header: reserved words, version 1, more reserved words, one member.
@@ -152,14 +152,14 @@ std::vector<uint8_t> makeCfrg(StringRef name, uint32_t stack) {
   put16(v, 0);    // reserved
   v.push_back(0); // update level
   v.push_back(0);
-  put32(v, 0);     // current version
-  put32(v, 0);     // old definition version
-  put32(v, stack); // application stack size
-  put16(v, 0);     // application library directory
-  v.push_back(1);  // an application
-  v.push_back(1);  // in the data fork
-  put32(v, 0);     // offset
-  put32(v, 0);     // length: to the end of the fork
+  put32(v, 0);      // current version
+  put32(v, 0);      // old definition version
+  put32(v, stack);  // application stack size
+  put16(v, 0);      // application library directory
+  v.push_back(1);   // an application
+  v.push_back(1);   // in the data fork
+  put32(v, 0);      // offset
+  put32(v, length); // 0: to the end of the fork
   put32(v, 0);
   put16(v, 0);
   put16(v, 0);
@@ -246,9 +246,9 @@ static uint16_t crc16(ArrayRef<uint8_t> b) {
   return crc;
 }
 
-std::vector<uint8_t> makeMacBinary(StringRef name, StringRef type,
-                                   StringRef creator, ArrayRef<uint8_t> dfork,
-                                   ArrayRef<uint8_t> rfork) {
+std::vector<uint8_t> makeMacBinaryHeader(StringRef name, StringRef type,
+                                         StringRef creator, uint32_t dataSize,
+                                         uint32_t resourceSize) {
   std::vector<uint8_t> h(128);
   name = name.substr(0, 63);
   h[1] = name.size();
@@ -266,12 +266,20 @@ std::vector<uint8_t> makeMacBinary(StringRef name, StringRef type,
               std::chrono::system_clock::now().time_since_epoch())
               .count();
   now += 2082844800; // seconds from 1904 to 1970
-  write32be(&h[83], dfork.size());
-  write32be(&h[87], rfork.size());
+  write32be(&h[83], dataSize);
+  write32be(&h[87], resourceSize);
   write32be(&h[91], now);
   write32be(&h[95], now);
   h[122] = h[123] = 129;
   write16be(&h[124], crc16(ArrayRef(h).take_front(124)));
+  return h;
+}
+
+std::vector<uint8_t> makeMacBinary(StringRef name, StringRef type,
+                                   StringRef creator, ArrayRef<uint8_t> dfork,
+                                   ArrayRef<uint8_t> rfork) {
+  std::vector<uint8_t> h =
+      makeMacBinaryHeader(name, type, creator, dfork.size(), rfork.size());
   for (ArrayRef<uint8_t> fork : {dfork, rfork}) {
     h.insert(h.end(), fork.begin(), fork.end());
     h.resize(alignTo(h.size(), 128));

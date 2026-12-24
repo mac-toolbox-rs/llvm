@@ -273,6 +273,14 @@ else()
   MESSAGE(SEND_ERROR "Unable to determine platform")
 endif()
 
+# LLVM as a program on classic Mac OS (Mac OS 9, PowerPC), over the POSIX
+# layer of the Mac SDK's C library. clang predefines Macintosh and macintosh
+# there, which are names in LLVM's own code.
+if(CMAKE_SYSTEM_NAME STREQUAL "ClassicMacOS")
+  add_compile_definitions(LLVM_CLASSIC_MACOS=1)
+  add_compile_options(-UMacintosh -Umacintosh)
+endif()
+
 if (CMAKE_SYSTEM_NAME STREQUAL "OS390")
   set(LLVM_HAVE_LINK_VERSION_SCRIPT 0)
 endif()

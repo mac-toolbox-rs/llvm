@@ -832,8 +832,9 @@ PPCTargetLowering::PPCTargetLowering(const PPCTargetMachine &TM,
       setOperationAction(ISD::SELECT, VT, Promote);
       AddPromotedToType (ISD::SELECT, VT, MVT::v4i32);
       setOperationAction(ISD::VSELECT, VT, Legal);
-      setOperationAction(ISD::SELECT_CC, VT, Promote);
-      AddPromotedToType (ISD::SELECT_CC, VT, MVT::v4i32);
+      // Not promoted like SELECT: that would turn the two compared operands
+      // into v4i32 as well, and compare the wrong lanes.
+      setOperationAction(ISD::SELECT_CC, VT, Expand);
       setOperationAction(ISD::STORE, VT, Promote);
       AddPromotedToType (ISD::STORE, VT, MVT::v4i32);
 
@@ -941,6 +942,19 @@ PPCTargetLowering::PPCTargetLowering(const PPCTargetMachine &TM,
 
     setOperationAction(ISD::MUL, MVT::v4f32, Legal);
     setOperationAction(ISD::FMA, MVT::v4f32, Legal);
+
+    // What the first AltiVec processors (G4, G5) do in one or a few
+    // instructions; with VSX there are better ones.
+    if (Subtarget.hasAltivec() && !Subtarget.hasVSX()) {
+      setOperationAction({ISD::FMINIMUM, ISD::FMAXIMUM, ISD::FMINIMUMNUM,
+                          ISD::FMAXIMUMNUM, ISD::FMINNUM, ISD::FMAXNUM},
+                         MVT::v4f32, Custom);
+      setOperationAction({ISD::FRINT, ISD::FROUNDEVEN}, MVT::v4f32, Legal);
+      setOperationAction(ISD::FROUND, MVT::v4f32, Custom);
+      setOperationAction({ISD::FP_TO_SINT_SAT, ISD::FP_TO_UINT_SAT}, MVT::v4i32,
+                         Custom);
+      setTargetDAGCombine({ISD::SETCC, ISD::BITCAST, ISD::BITREVERSE});
+    }
 
     if (Subtarget.hasVSX()) {
       setOperationAction(ISD::FDIV, MVT::v4f32, Legal);
@@ -11913,6 +11927,180 @@ static bool getVectorCompareInfo(SDValue Intrin, int &CompareOpc,
 
 /// LowerINTRINSIC_WO_CHAIN - If this is an intrinsic that we want to custom
 /// lower, do it, otherwise return null.
+/// vctsxs and vctuxs saturate, and make 0 of a NaN.
+static SDValue lowerAltivecFPToIntSat(SDValue Op, SelectionDAG &DAG) {
+  SDValue Src = Op.getOperand(0);
+  if (Op.getValueType() != MVT::v4i32 || Src.getValueType() != MVT::v4f32 ||
+      cast<VTSDNode>(Op.getOperand(1))->getVT().getScalarSizeInBits() != 32)
+    return SDValue();
+  SDLoc DL(Op);
+  unsigned IID = Op.getOpcode() == ISD::FP_TO_SINT_SAT
+                     ? Intrinsic::ppc_altivec_vctsxs
+                     : Intrinsic::ppc_altivec_vctuxs;
+  return DAG.getNode(ISD::INTRINSIC_WO_CHAIN, DL, MVT::v4i32,
+                     DAG.getConstant(IID, DL, MVT::i32), Src,
+                     DAG.getTargetConstant(0, DL, MVT::i32));
+}
+
+/// vmaxfp and vminfp are IEEE 754-2019's maximum and minimum: a NaN if either
+/// operand is one, and +0 greater than -0. For the operations that prefer the
+/// number, each NaN is first replaced by the other operand.
+static SDValue lowerAltivecFMinMax(SDValue Op, SelectionDAG &DAG) {
+  SDLoc DL(Op);
+  unsigned Opc = Op.getOpcode();
+  SDValue LHS = Op.getOperand(0), RHS = Op.getOperand(1);
+  bool IsMax =
+      Opc == ISD::FMAXIMUM || Opc == ISD::FMAXIMUMNUM || Opc == ISD::FMAXNUM;
+  if (Opc != ISD::FMAXIMUM && Opc != ISD::FMINIMUM &&
+      !Op->getFlags().hasNoNaNs()) {
+    auto NumberOr = [&](SDValue V, SDValue Other) {
+      if (DAG.isKnownNeverNaN(V))
+        return V;
+      SDValue IsNumber = DAG.getSetCC(DL, MVT::v4i32, V, V, ISD::SETOEQ);
+      return DAG.getNode(ISD::VSELECT, DL, MVT::v4f32, IsNumber, V, Other);
+    };
+    SDValue L = NumberOr(LHS, RHS);
+    RHS = NumberOr(RHS, LHS);
+    LHS = L;
+  }
+  unsigned IID =
+      IsMax ? Intrinsic::ppc_altivec_vmaxfp : Intrinsic::ppc_altivec_vminfp;
+  return DAG.getNode(ISD::INTRINSIC_WO_CHAIN, DL, MVT::v4f32,
+                     DAG.getConstant(IID, DL, MVT::i32), LHS, RHS);
+}
+
+/// Halfway cases away from zero, which vrfin does not do: truncate, and go one
+/// further where at least a half was cut off. The difference is exact, and a
+/// NaN or an infinity gives a comparison that is false.
+static SDValue lowerAltivecFRound(SDValue Op, SelectionDAG &DAG) {
+  if (Op.getValueType() != MVT::v4f32)
+    return SDValue();
+  SDLoc DL(Op);
+  SDValue X = Op.getOperand(0);
+  SDValue Trunc = DAG.getNode(ISD::FTRUNC, DL, MVT::v4f32, X);
+  SDValue Cut = DAG.getNode(ISD::FABS, DL, MVT::v4f32,
+                            DAG.getNode(ISD::FSUB, DL, MVT::v4f32, X, Trunc));
+  SDValue One = DAG.getNode(ISD::FCOPYSIGN, DL, MVT::v4f32,
+                            DAG.getConstantFP(1.0, DL, MVT::v4f32), X);
+  SDValue Next = DAG.getNode(ISD::FADD, DL, MVT::v4f32, Trunc, One);
+  SDValue Away = DAG.getSetCC(
+      DL, MVT::v4i32, Cut, DAG.getConstantFP(0.5, DL, MVT::v4f32), ISD::SETOGE);
+  return DAG.getNode(ISD::VSELECT, DL, MVT::v4f32, Away, Next, Trunc);
+}
+
+/// The vector of 16 bytes for a mask of 16, 8 or 4 bits, or an invalid type.
+static MVT getAltivecMaskType(SDValue Bitcast, const PPCSubtarget &Subtarget) {
+  if (!Subtarget.hasAltivec() || Subtarget.hasVSX() ||
+      Subtarget.isLittleEndian() || Bitcast.getOpcode() != ISD::BITCAST ||
+      !Bitcast.getValueType().isScalarInteger())
+    return MVT::INVALID_SIMPLE_VALUE_TYPE;
+  EVT VT = Bitcast.getOperand(0).getValueType();
+  if (VT == MVT::v16i1)
+    return MVT::v16i8;
+  if (VT == MVT::v8i1)
+    return MVT::v8i16;
+  if (VT == MVT::v4i1)
+    return MVT::v4i32;
+  return MVT::INVALID_SIMPLE_VALUE_TYPE;
+}
+
+/// Whether N asks if all, any, or none of the bits of a vector mask are set:
+///   setcc (iN bitcast (vNi1 Mask)), 0 or -1, eq or ne
+static bool isAltivecMaskTest(SDNode *N) {
+  if (N->getOpcode() != ISD::SETCC)
+    return false;
+  ISD::CondCode CC = cast<CondCodeSDNode>(N->getOperand(2))->get();
+  return (CC == ISD::SETEQ || CC == ISD::SETNE) &&
+         (isNullConstant(N->getOperand(1)) ||
+          isAllOnesConstant(N->getOperand(1)));
+}
+
+/// Such a test is one comparison of the mask with zero that sets CR6: its LT
+/// bit says that all bytes are zero, and its EQ bit that none is.
+static SDValue combineAltivecMaskTest(SDNode *N,
+                                      TargetLowering::DAGCombinerInfo &DCI,
+                                      const PPCSubtarget &Subtarget) {
+  if (!DCI.isBeforeLegalize() || !isAltivecMaskTest(N))
+    return SDValue();
+  MVT VT = getAltivecMaskType(N->getOperand(0), Subtarget);
+  if (VT == MVT::INVALID_SIMPLE_VALUE_TYPE)
+    return SDValue();
+  SelectionDAG &DAG = DCI.DAG;
+  SDLoc DL(N);
+  SDValue Mask =
+      DAG.getNode(ISD::SIGN_EXTEND, DL, VT, N->getOperand(0).getOperand(0));
+  // The CR6 field of the intrinsic: 0 for EQ, 2 for LT.
+  unsigned Field = isNullConstant(N->getOperand(1)) ? 2 : 0;
+  SDValue Test = DAG.getNode(
+      ISD::INTRINSIC_WO_CHAIN, DL, MVT::i32,
+      DAG.getConstant(Intrinsic::ppc_altivec_vcmpequb_p, DL, MVT::i32),
+      DAG.getConstant(Field, DL, MVT::i32), DAG.getBitcast(MVT::v16i8, Mask),
+      DAG.getConstant(0, DL, MVT::v16i8));
+  // The intrinsic gives 1 when the bit is set.
+  ISD::CondCode CC = cast<CondCodeSDNode>(N->getOperand(2))->get();
+  return DAG.getSetCC(DL, N->getValueType(0), Test,
+                      DAG.getConstant(0, DL, MVT::i32),
+                      CC == ISD::SETEQ ? ISD::SETNE : ISD::SETEQ);
+}
+
+/// The bits of a vector mask as a number, the first lane highest, or lowest
+/// where N is a bitreverse of that: each lane keeps the bit of its place, and
+/// the sums across the vector collect them.
+static SDValue combineAltivecMaskBits(SDNode *N,
+                                      TargetLowering::DAGCombinerInfo &DCI,
+                                      const PPCSubtarget &Subtarget) {
+  if (!DCI.isBeforeLegalize())
+    return SDValue();
+  bool FirstLowest = N->getOpcode() == ISD::BITREVERSE;
+  SDValue Cast = FirstLowest ? N->getOperand(0) : SDValue(N, 0);
+  MVT VT = getAltivecMaskType(Cast, Subtarget);
+  if (VT == MVT::INVALID_SIMPLE_VALUE_TYPE)
+    return SDValue();
+  // These users have something better.
+  if (!FirstLowest && all_of(N->users(), [](SDNode *User) {
+        return isAltivecMaskTest(User) || User->getOpcode() == ISD::BITREVERSE;
+      }))
+    return SDValue();
+  SelectionDAG &DAG = DCI.DAG;
+  SDLoc DL(N);
+  unsigned Lanes = VT.getVectorNumElements();
+  MVT LaneVT = VT.getVectorElementType();
+  SmallVector<SDValue, 16> Places;
+  for (unsigned I = 0; I != Lanes; ++I)
+    Places.push_back(DAG.getConstant(
+        1u << (FirstLowest ? I % 8 : (Lanes == 4 ? 3 : 7) - I % 8), DL,
+        LaneVT));
+  SDValue Bits =
+      DAG.getNode(ISD::AND, DL, VT,
+                  DAG.getNode(ISD::SIGN_EXTEND, DL, VT, Cast.getOperand(0)),
+                  DAG.getBuildVector(VT, DL, Places));
+  if (Lanes == 16) {
+    // Lane I of the first eight and lane I of the others make one halfword.
+    // The highest may be negative, which the low 16 bits of a sum do not show.
+    SmallVector<int, 16> Pairs;
+    for (int I = 0; I != 8; ++I) {
+      Pairs.push_back(FirstLowest ? I + 8 : I);
+      Pairs.push_back(FirstLowest ? I : I + 8);
+    }
+    Bits = DAG.getBitcast(
+        MVT::v8i16,
+        DAG.getVectorShuffle(VT, DL, Bits, DAG.getUNDEF(VT), Pairs));
+  }
+  SDValue Zero = DAG.getConstant(0, DL, MVT::v4i32);
+  // They have a chain because they can set VSCR's SAT bit, which these do not.
+  auto Sum = [&](unsigned IID, SDValue V) {
+    return DAG.getNode(
+        ISD::INTRINSIC_W_CHAIN, DL, DAG.getVTList(MVT::v4i32, MVT::Other),
+        DAG.getEntryNode(), DAG.getConstant(IID, DL, MVT::i32), V, Zero);
+  };
+  if (Lanes != 4)
+    Bits = Sum(Intrinsic::ppc_altivec_vsum4shs, Bits);
+  Bits = Sum(Intrinsic::ppc_altivec_vsumsws, Bits);
+  Bits = DAG.getNode(ISD::EXTRACT_VECTOR_ELT, DL, MVT::i32, Bits,
+                     DAG.getVectorIdxConstant(3, DL));
+  return DAG.getZExtOrTrunc(Bits, DL, N->getValueType(0));
+}
+
 SDValue PPCTargetLowering::LowerINTRINSIC_WO_CHAIN(SDValue Op,
                                                    SelectionDAG &DAG) const {
   unsigned IntrinsicID = Op.getConstantOperandVal(0);
@@ -13645,6 +13833,12 @@ SDValue PPCTargetLowering::LowerUCMP(SDValue Op, SelectionDAG &DAG) const {
     A = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i64, A);
     B = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i64, B);
     OpVT = MVT::i64;
+  } else if (OpVT == MVT::i1) {
+    // With CR bits i1 is a legal type, but the carry instructions work on
+    // registers.
+    A = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i32, A);
+    B = DAG.getNode(ISD::ZERO_EXTEND, DL, MVT::i32, B);
+    OpVT = MVT::i32;
   }
 
   // First compute diff = A - B.
@@ -13803,6 +13997,15 @@ SDValue PPCTargetLowering::LowerOperation(SDValue Op, SelectionDAG &DAG) const {
   case ISD::STRICT_FP_TO_SINT:
   case ISD::FP_TO_UINT:
   case ISD::FP_TO_SINT:         return LowerFP_TO_INT(Op, DAG, SDLoc(Op));
+  case ISD::FP_TO_SINT_SAT:
+  case ISD::FP_TO_UINT_SAT:     return lowerAltivecFPToIntSat(Op, DAG);
+  case ISD::FMINIMUM:
+  case ISD::FMAXIMUM:
+  case ISD::FMINIMUMNUM:
+  case ISD::FMAXIMUMNUM:
+  case ISD::FMINNUM:
+  case ISD::FMAXNUM:            return lowerAltivecFMinMax(Op, DAG);
+  case ISD::FROUND:             return lowerAltivecFRound(Op, DAG);
   case ISD::STRICT_UINT_TO_FP:
   case ISD::STRICT_SINT_TO_FP:
   case ISD::UINT_TO_FP:
@@ -18811,6 +19014,10 @@ SDValue PPCTargetLowering::PerformDAGCombine(SDNode *N,
   case ISD::TRUNCATE:
     return combineTRUNCATE(N, DCI);
   case ISD::SETCC:
+    if (SDValue Mask = combineAltivecMaskTest(N, DCI, Subtarget))
+      return Mask;
+    if (!Subtarget.useCRBits())
+      break;
     if (SDValue CSCC = combineSetCC(N, DCI))
       return CSCC;
     [[fallthrough]];
@@ -19544,7 +19751,13 @@ SDValue PPCTargetLowering::PerformDAGCombine(SDNode *N,
   case PPCISD::SUBE:
     return DAGCombineSube(N, DCI);
 
+  case ISD::BITREVERSE:
+    return combineAltivecMaskBits(N, DCI, Subtarget);
   case ISD::BITCAST:
+    if (SDValue Bits = combineAltivecMaskBits(N, DCI, Subtarget))
+      return Bits;
+    if (!Subtarget.hasP8Vector())
+      break;
     return DAGCombineBitcast(N, DCI);
   }
 

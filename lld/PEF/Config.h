@@ -15,6 +15,7 @@
 #include "MemoryPlan.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/Support/FileSystem.h"
 #include <optional>
 #include <string>
 #include <vector>
@@ -48,10 +49,14 @@ struct Config {
   std::string mapFile;   // write where each csect went here
   std::string debugFile; // write the symbols and the DWARF here, as XCOFF
   std::string entry = "main";
+  bool shared = false;                  // --shared: a library or plug-in
+  std::vector<std::string> exportNames; // --export
+  std::string pluginHost;               // --plugin-host: an import index
+  std::string fragmentName;             // the library that the program is
   std::string name; // these three in Mac OS Roman
   std::string creator = "????";
   std::string type = "APPL";
-  std::string importFile;
+  std::vector<std::string> importFiles; // the first that has a name counts
   std::vector<std::string> searchPaths;
   uint32_t sizeKB = 2048;            // the partition the program asks for
   bool sizeGiven = false;            // --size was given
@@ -59,6 +64,10 @@ struct Config {
   MemoryOptions memory;              // the C library's memory plan
   uint32_t stack = 0;                // the main thread's stack, 0: the default
   bool stackPaint = false;
+  uint32_t segmentSize = 0;               // --segment-size in bytes, 0: none
+  std::vector<std::string> residentGlobs; // --resident
+  std::string segmentOrder;               // --segment-order: a file
+  bool segmentTrace = false;              // --segment-trace
   bool backgroundOnly = false;
   bool carbon = false;
   bool gc = true;
@@ -69,6 +78,11 @@ struct Config {
 // the least, as the C library's start-up has them.
 constexpr uint32_t minStack = 16 * 1024;
 constexpr uint32_t minHeap = 32 * 1024;
+
+// The C library's side of segments (its segment.c): the routine that a stub
+// jumps to, and the structure through which it finds the segments.
+constexpr llvm::StringLiteral segmentFaultName = "__mac_segment_fault";
+constexpr llvm::StringLiteral segmentConfigName = "__mac_segment_config";
 
 struct Ctx {
   Config arg;
@@ -90,12 +104,21 @@ struct Ctx {
   std::vector<InputCsect *> tableParts;
   llvm::DenseMap<InputCsect *, std::vector<Symbol *>> tableSlots;
 
+  // The objects whose code is not in memory (ObjFile::textLeftOut): the file
+  // that has it, and where the object starts in that file. The writer reads
+  // it when it writes the program.
+  llvm::DenseMap<const xcoff::ObjFile *, std::pair<llvm::StringRef, uint64_t>>
+      textOf;
+
   void reset() { *this = Ctx(); }
 };
 
 extern Ctx ctx;
 
 void writeResult();
+
+// Read size bytes at offset off of a file. False when it has not as many.
+bool readAt(llvm::sys::fs::file_t fd, void *to, uint64_t size, uint64_t off);
 } // namespace lld::pef
 
 #endif

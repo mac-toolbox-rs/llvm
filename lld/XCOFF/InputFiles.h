@@ -52,6 +52,9 @@ struct InputCsect {
   uint32_t oldAddr = 0; // address in the input object
   uint32_t size = 0;
   llvm::ArrayRef<uint8_t> data; // empty means zero filled
+  // Where the data is in the object's file, when it was left out of memory
+  // (ObjFile::textLeftOut); then data is empty.
+  uint32_t dataOffset = 0;
   std::vector<Reloc> relocs;
   OutKind out = OutKind::Discard;
   bool live = true;
@@ -86,6 +89,11 @@ public:
   void parse();
 
   std::string getName() const;
+
+  // The size of the object's file, when mb leaves out the contents of its text
+  // section (the PEF linker reads those when it writes the program): the
+  // section header then still has their place in the file. 0 otherwise.
+  uint64_t textLeftOut = 0;
 
   llvm::MemoryBufferRef mb;
   std::string archiveName;

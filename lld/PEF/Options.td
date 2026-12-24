@@ -13,7 +13,19 @@ def e : JoinedOrSeparate<["-"], "e">, MetaVarName<"<symbol>">,
 def entry : Separate<["--"], "entry">, Alias<e>;
 def entry_eq : Joined<["--"], "entry=">, Alias<e>;
 defm imports : Eq<"imports", "<file>",
-    "The import index: a JSON file with what the shared libraries export "
-    "(default: imports.json in a -L directory)">;
+    "An import index: a JSON file with what the shared libraries export "
+    "(default: imports.json in a -L directory); the first with a name counts">;
 defm pef : Eq<"pef", "<file>", "Write the bare PEF container here">;
 def carbon : F<"carbon">, HelpText<"Import from CarbonLib before others">;
+def shared : F<"shared">, HelpText<"Write a library or a plug-in">;
+defm export : Eq<"export", "<symbol>", "Export this symbol">;
+defm plugin_host : Eq<"plugin-host", "<file>",
+    "An import index with one library: export its names, for plug-ins">;
+defm segment_size : Eq<"segment-size", "<KiB>",
+    "Cut the code into segments of this size, loaded when they are called">;
+defm segment_order : Eq<"segment-order", "<file>",
+    "The order of the functions in the segments">;
+def segment_trace : F<"segment-trace">,
+    HelpText<"Let the program write the functions that it calls">;
+defm resident : Eq<"resident", "<glob>",
+    "Keep these functions in memory, not in a segment">;
