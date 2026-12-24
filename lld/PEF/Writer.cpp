@@ -40,11 +40,13 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/Support/Endian.h"
-#include "llvm/Support/FileOutputBuffer.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/Format.h"
 #include "llvm/Support/GlobPattern.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/Path.h"
+#include "llvm/Support/raw_ostream.h"
+#include <deque>
 #include <map>
 
 using namespace llvm;
@@ -130,6 +132,27 @@ struct Fixup {
   ImportSym *import = nullptr;
 };
 
+// A file to write, in pieces: a program can have hundreds of megabytes, which
+// should not be in memory twice. A piece belongs to someone else, unless it
+// is moved in.
+struct Pieces {
+  std::vector<ArrayRef<uint8_t>> list;
+  std::deque<std::vector<uint8_t>> owned;
+  uint64_t size = 0;
+
+  void add(ArrayRef<uint8_t> piece) {
+    list.push_back(piece);
+    size += piece.size();
+  }
+  void add(std::vector<uint8_t> &&piece) {
+    owned.push_back(std::move(piece));
+    add(ArrayRef<uint8_t>(owned.back()));
+  }
+  void align(uint64_t to) {
+    add(std::vector<uint8_t>(alignTo(size, to) - size));
+  }
+};
+
 class Writer {
 public:
   void run();
@@ -143,7 +166,8 @@ private:
   uint8_t *at(const InputCsect *c, uint32_t off);
   std::vector<uint16_t> relocInstructions();
   std::vector<uint8_t> makeLoader();
-  std::vector<uint8_t> makePEF();
+  void copyContents();
+  void makePEF(Pieces &pef);
   void setStack();
   void setMemoryPlan();
   void checkMemory();
@@ -171,7 +195,7 @@ private:
     std::vector<InputCsect *> code;
     Group group;
     struct Slot {
-      uint32_t data;  // offset in the data section
+      uint32_t data; // offset in the data section
       Dest dest;
     };
     std::vector<Slot> funcs, others;
@@ -199,7 +223,7 @@ private:
   void assignSegments();
   void placeSegments(uint32_t &pos);
   void writeSegments();
-  void addSegments(std::vector<uint8_t> &pef);
+  void addSegments(Pieces &pef);
   uint32_t destAddr(const Target &t) {
     return t.kind == Target::Import ? glueAddr.lookup(t.import)
                                     : t.csect->outAddr + t.offset;
@@ -508,10 +532,13 @@ void Writer::layout() {
 void Writer::assignSegments() {
   DenseSet<const InputCsect *> resident;
   std::vector<GlobPattern> globs;
-  std::vector<std::string> patterns = {
-      "*libc.a*",       "*libmacos.a*",      "*libmacrt.a*",
-      "*libunwind*",    "*libmacconsole.a*", "*libmactask.a*",
-      "*libcompiler_builtins*"};
+  std::vector<std::string> patterns = {"*libc.a*",
+                                       "*libmacos.a*",
+                                       "*libmacrt.a*",
+                                       "*libunwind*",
+                                       "*libmacconsole.a*",
+                                       "*libmactask.a*",
+                                       "*libcompiler_builtins*"};
   llvm::append_range(patterns, ctx.arg.residentGlobs);
   for (const std::string &g : patterns) {
     Expected<GlobPattern> pat = GlobPattern::create(saver().save(g));
@@ -596,9 +623,9 @@ void Writer::assignSegments() {
           continue;
         const SymRef &ref = f->syms[r.symIdx];
         const InputCsect *t =
-            !ref.sym ? ref.csect
-                     : (ref.sym->kind == Symbol::Defined ? ref.sym->csect
-                                                         : nullptr);
+            !ref.sym
+                ? ref.csect
+                : (ref.sym->kind == Symbol::Defined ? ref.sym->csect : nullptr);
         if (!t || t == c || !isCode(t))
           continue;
         if (!negs.count(r.vaddr)) {
@@ -777,8 +804,7 @@ void Writer::writeSegments() {
     for (const auto &[t, slot] : g.dests) {
       if (slot < ownSlots)
         continue;
-      write32be(&dataImg[slot],
-                segOf(t) ? stubOf.at(destKey(t)) : destAddr(t));
+      write32be(&dataImg[slot], segOf(t) ? stubOf.at(destKey(t)) : destAddr(t));
       fixups[slot] = {Fixup::Code};
     }
   };
@@ -848,13 +874,12 @@ void Writer::writeSegments() {
 }
 
 // Put the segments after the program's container, and their places into its
-// data section, which is not compressed.
-void Writer::addSegments(std::vector<uint8_t> &pef) {
-  uint32_t dataOff = read32be(&pef[40 + 28 + 20]);
+// data section, which is not compressed. (pef refers to dataImg.)
+void Writer::addSegments(Pieces &pef) {
   for (size_t i = 0; i < segments.size(); ++i) {
     Segment &seg = segments[i];
-    pef.resize(alignTo(pef.size(), 4096));
-    seg.fileOffset = pef.size();
+    pef.align(4096);
+    seg.fileOffset = pef.size;
     // A container with a code section and an empty loader section, whose main
     // symbol is the start of the code.
     constexpr uint32_t loaderOff = 40 + 2 * 28;
@@ -881,10 +906,10 @@ void Writer::addSegments(std::vector<uint8_t> &pef) {
     write32be(l + 16, -1);
     for (unsigned o : {36, 40, 44})
       write32be(l + o, 56);
-    pef.insert(pef.end(), h.begin(), h.end());
-    pef.insert(pef.end(), seg.img.begin(), seg.img.end());
-    seg.fileSize = pef.size() - seg.fileOffset;
-    uint8_t *e = &pef[dataOff + segmentTable + segmentEntry * i];
+    pef.add(std::move(h));
+    pef.add(seg.img);
+    seg.fileSize = pef.size - seg.fileOffset;
+    uint8_t *e = &dataImg[segmentTable + segmentEntry * i];
     write32be(e, seg.fileOffset);
     write32be(e + 4, seg.fileSize);
   }
@@ -968,8 +993,7 @@ void Writer::applyRelocs(InputCsect *c) {
         error(where(c, off) + ": difference of symbols in two sections");
         continue;
       }
-      uint32_t addend =
-          read32be(p) - (symValue - f->syms[negs[r.vaddr]].value);
+      uint32_t addend = read32be(p) - (symValue - f->syms[negs[r.vaddr]].value);
       write32be(p, address(t) - address(n) + addend);
       continue;
     }
@@ -1253,7 +1277,7 @@ std::vector<uint8_t> Writer::makeLoader() {
     write32be(p + 0, 1); // the main symbol is in the data section
     write32be(p + 4, entry->csect->outAddr + entry->offset);
   }
-  write32be(p + 8, -1); // no initialization function
+  write32be(p + 8, -1);  // no initialization function
   write32be(p + 16, -1); // no termination function
   write32be(p + 24, libs.size());
   write32be(p + 28, syms.size());
@@ -1298,7 +1322,7 @@ std::vector<uint8_t> Writer::makeLoader() {
   return l;
 }
 
-std::vector<uint8_t> Writer::makePEF() {
+void Writer::makePEF(Pieces &pef) {
   std::vector<uint8_t> loader = makeLoader();
   struct Section {
     ArrayRef<uint8_t> body;
@@ -1310,16 +1334,17 @@ std::vector<uint8_t> Writer::makePEF() {
       {dataImg, dataSize, 1, 1},                 // data, one per process
       {loader, (uint32_t)loader.size(), 4, 4},
   };
-  std::vector<uint8_t> out(40 + 28 * std::size(sections));
+  uint32_t size = alignTo(40 + 28 * std::size(sections), 16);
+  std::vector<uint8_t> out(size);
   memcpy(&out[0], "Joy!peffpwpc", 12);
   write32be(&out[12], 1); // format version
   write16be(&out[32], std::size(sections));
   write16be(&out[34], 2); // sections that the loader instantiates
   for (size_t i = 0; i < std::size(sections); ++i) {
     const Section &s = sections[i];
-    out.resize(alignTo(out.size(), 16));
-    uint32_t off = out.size();
-    out.insert(out.end(), s.body.begin(), s.body.end());
+    size = alignTo(size, 16);
+    uint32_t off = size;
+    size += s.body.size();
     uint8_t *h = &out[40 + 28 * i];
     write32be(h + 0, -1); // no name
     write32be(h + 8, s.total);
@@ -1330,7 +1355,12 @@ std::vector<uint8_t> Writer::makePEF() {
     h[25] = s.share;
     h[26] = 4; // aligned to 16 bytes
   }
-  return out;
+  pef.add(std::move(out));
+  pef.add(codeImg);
+  pef.align(16);
+  pef.add(dataImg);
+  pef.align(16);
+  pef.add(std::move(loader));
 }
 
 // Write --stack and --stack-paint into the C library's __mac_stack_config
@@ -1338,8 +1368,8 @@ std::vector<uint8_t> Writer::makePEF() {
 void Writer::setStack() {
   constexpr uint32_t magic = 0x5354414b;
   Symbol *s = xcoff::symtabFind("__mac_stack_config");
-  if (!s || s->kind != Symbol::Defined || !s->csect->live ||
-      isCode(s->csect) || s->csect->out == OutKind::Bss) {
+  if (!s || s->kind != Symbol::Defined || !s->csect->live || isCode(s->csect) ||
+      s->csect->out == OutKind::Bss) {
     if (ctx.arg.stackPaint)
       error("--stack-paint needs the C library (its __mac_stack_config)");
     return;
@@ -1389,8 +1419,8 @@ void Writer::setMemoryPlan() {
   uint32_t at = s->csect->outAddr + s->offset;
   MutableArrayRef<uint8_t> config;
   if (at <= img.size())
-    config = MutableArrayRef<uint8_t>(img).drop_front(at).take_front(
-        objectSize(s));
+    config =
+        MutableArrayRef<uint8_t>(img).drop_front(at).take_front(objectSize(s));
   Config &c = ctx.arg;
   applyMemoryPlan(MemCpu::PPC, config, c.memory, dataSize, c.stack, threads,
                   c.sizeGiven, c.sizeKB, c.minSizeKB);
@@ -1398,7 +1428,8 @@ void Writer::setMemoryPlan() {
 
 // Stop when the partition options cannot work, or when the minimum partition
 // cannot hold the data section, the stack and the least heap. The code is
-// loaded outside the partition with virtual memory, else it enlarges the partition.
+// loaded outside the partition with virtual memory, else it enlarges the
+// partition.
 void Writer::checkMemory() {
   const Config &c = ctx.arg;
   if (c.sizeKB == 0) {
@@ -1539,8 +1570,7 @@ std::vector<uint8_t> Writer::makeDebugFile() {
       if (c->isTOCAnchor())
         anchorSym = syms.size();
       csectSym[c] = syms.size();
-      int16_t sn =
-          isCode(c) ? snText : c->out == OutKind::Bss ? snBss : snData;
+      int16_t sn = isCode(c) ? snText : c->out == OutKind::Bss ? snBss : snData;
       uint8_t type = c->out == OutKind::Bss ? XTY_CM : XTY_SD;
       // The anchor's value is what r2 holds.
       uint32_t value = debugAddr(c, 0) + (c->isTOCAnchor() ? tocBias : 0);
@@ -1586,8 +1616,8 @@ std::vector<uint8_t> Writer::makeDebugFile() {
       {".bss", debugDataBase + dataInit, dataSize - dataInit, STYP_BSS, {}},
   };
   for (const Dwarf &d : dwarf)
-    sections.push_back({d.name, 0, (uint32_t)d.body.size(),
-                        STYP_DWARF | d.subtype, d.body});
+    sections.push_back(
+        {d.name, 0, (uint32_t)d.body.size(), STYP_DWARF | d.subtype, d.body});
 
   constexpr uint32_t fileHeaderSize = 20, sectionHeaderSize = 40;
   uint64_t pos = fileHeaderSize + sectionHeaderSize * sections.size();
@@ -1652,16 +1682,83 @@ std::vector<uint8_t> Writer::makeDebugFile() {
   return out;
 }
 
-void writeFile(StringRef path, ArrayRef<uint8_t> bytes) {
-  Expected<std::unique_ptr<FileOutputBuffer>> bufOr =
-      FileOutputBuffer::create(path, bytes.size());
-  if (!bufOr) {
-    error("cannot open " + path + ": " + toString(bufOr.takeError()));
+void writeFile(StringRef path, const Pieces &file) {
+  std::error_code ec;
+  raw_fd_ostream os(path, ec, sys::fs::OF_None);
+  if (ec) {
+    error("cannot open " + path + ": " + ec.message());
     return;
   }
-  memcpy((*bufOr)->getBufferStart(), bytes.data(), bytes.size());
-  if (Error e = (*bufOr)->commit())
-    error("cannot write " + path + ": " + toString(std::move(e)));
+  for (ArrayRef<uint8_t> piece : file.list)
+    os.write(reinterpret_cast<const char *>(piece.data()), piece.size());
+  os.close();
+  if (os.has_error()) {
+    error("cannot write " + path + ": " + os.error().message());
+    os.clear_error();
+    // Not half a program.
+    if (sys::fs::is_regular_file(path))
+      sys::fs::remove(path);
+  }
+}
+
+// Copy the csects to their places in the program. The code comes from the
+// files, one object at a time, when it is not in memory.
+void Writer::copyContents() {
+  std::vector<std::tuple<StringRef, uint64_t, ObjFile *>> files;
+  for (ObjFile *f : xcoff::ctx.objects) {
+    bool left = false;
+    for (InputCsect *c : f->csects) {
+      if (!c->live || c->out == OutKind::Bss || alias.count(c))
+        continue;
+      if (!c->data.empty())
+        memcpy(at(c, 0), c->data.data(), c->size);
+      left |= c->dataOffset != 0;
+    }
+    if (left) {
+      auto [path, start] = ctx.textOf.lookup(f);
+      files.emplace_back(path, start, f);
+    }
+  }
+  // Each file is opened once, and read from its start to its end.
+  llvm::sort(files, [](const auto &a, const auto &b) {
+    return std::tie(std::get<0>(a), std::get<1>(a)) <
+           std::tie(std::get<0>(b), std::get<1>(b));
+  });
+  std::vector<uint8_t> buf;
+  for (size_t i = 0; i < files.size();) {
+    StringRef path = std::get<0>(files[i]);
+    Expected<sys::fs::file_t> fd = sys::fs::openNativeFileForRead(path);
+    if (!fd) {
+      error("cannot open " + path + ": " + toString(fd.takeError()));
+      return;
+    }
+    for (; i < files.size() && std::get<0>(files[i]) == path; ++i) {
+      uint64_t start = std::get<1>(files[i]);
+      ObjFile *f = std::get<2>(files[i]);
+      uint32_t from = UINT32_MAX, to = 0;
+      auto each = [&](auto fn) {
+        for (InputCsect *c : f->csects)
+          if (c->live && c->dataOffset && !alias.count(c))
+            fn(c);
+      };
+      each([&](InputCsect *c) {
+        from = std::min(from, c->dataOffset);
+        to = std::max(to, c->dataOffset + c->size);
+      });
+      if (buf.size() < to - from)
+        buf.resize(to - from);
+      if (!readAt(*fd, buf.data(), to - from, start + from)) {
+        error("cannot read " + toString(f));
+        break;
+      }
+      each([&](InputCsect *c) {
+        memcpy(at(c, 0), &buf[c->dataOffset - from], c->size);
+      });
+    }
+    (void)sys::fs::closeFile(*fd);
+    if (errorCount())
+      return;
+  }
 }
 
 void Writer::run() {
@@ -1669,14 +1766,9 @@ void Writer::run() {
   if (errorCount())
     return;
 
-  for (std::vector<InputCsect *> *list : {&code, &data, &toc})
-    for (InputCsect *c : *list)
-      if (!c->data.empty())
-        memcpy(at(c, 0), c->data.data(), c->size);
-  for (Segment &seg : segments)
-    for (InputCsect *c : seg.code)
-      if (!c->data.empty())
-        memcpy(at(c, 0), c->data.data(), c->size);
+  copyContents();
+  if (errorCount())
+    return;
 
   // The linker's entries of the constructor and destructor tables:
   // pointers to descriptors.
@@ -1730,14 +1822,15 @@ void Writer::run() {
   if (errorCount())
     return;
 
-  std::vector<uint8_t> pef = makePEF();
+  Pieces pef;
+  makePEF(pef);
   if (errorCount())
     return;
 
   const Config &c = ctx.arg;
   uint32_t mainSize = 0;
   if (!segments.empty()) {
-    mainSize = pef.size();
+    mainSize = pef.size;
     addSegments(pef);
   }
   if (!c.pefFile.empty())
@@ -1756,16 +1849,25 @@ void Writer::run() {
         {"SIZE", -1,
          makeSize(c.sizeKB, c.minSizeKB.value_or(c.sizeKB), c.backgroundOnly)},
     };
-    writeFile(c.outputFile,
-              makeMacBinary(name, c.type, c.creator, pef,
-                            makeResourceFork(resources)));
+    std::vector<uint8_t> fork = makeResourceFork(resources);
+    Pieces file;
+    file.add(
+        makeMacBinaryHeader(name, c.type, c.creator, pef.size, fork.size()));
+    for (ArrayRef<uint8_t> piece : pef.list)
+      file.add(piece);
+    file.align(128);
+    file.add(std::move(fork));
+    file.align(128);
+    writeFile(c.outputFile, file);
   }
 
   if (!c.debugFile.empty()) {
     std::vector<uint8_t> debug = makeDebugFile();
     if (errorCount())
       return;
-    writeFile(c.debugFile, debug);
+    Pieces file;
+    file.add(std::move(debug));
+    writeFile(c.debugFile, file);
   }
 
   if (!c.mapFile.empty()) {

@@ -43,7 +43,16 @@ std::vector<uint8_t> makeSize(uint32_t kb, uint32_t minKB, bool backgroundOnly);
 
 std::vector<uint8_t> makeResourceFork(llvm::ArrayRef<Resource> resources);
 
-// A MacBinary II file. The dates are the time now, or SOURCE_DATE_EPOCH.
+// The header of a MacBinary II file. The data fork and the resource fork come
+// after it, each filled up to a multiple of 128 bytes. The dates are the time
+// now, or SOURCE_DATE_EPOCH.
+std::vector<uint8_t> makeMacBinaryHeader(llvm::StringRef name,
+                                         llvm::StringRef type,
+                                         llvm::StringRef creator,
+                                         uint32_t dataSize,
+                                         uint32_t resourceSize);
+
+// The whole file.
 std::vector<uint8_t> makeMacBinary(llvm::StringRef name, llvm::StringRef type,
                                    llvm::StringRef creator,
                                    llvm::ArrayRef<uint8_t> dataFork,

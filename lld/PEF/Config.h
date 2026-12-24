@@ -15,6 +15,7 @@
 #include "MemoryPlan.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/Support/FileSystem.h"
 #include <optional>
 #include <string>
 #include <vector>
@@ -44,8 +45,8 @@ struct ImportRef {
 
 struct Config {
   std::string outputFile;
-  std::string pefFile; // also write the bare PEF container here
-  std::string mapFile; // write where each csect went here
+  std::string pefFile;   // also write the bare PEF container here
+  std::string mapFile;   // write where each csect went here
   std::string debugFile; // write the symbols and the DWARF here, as XCOFF
   std::string entry = "main";
   bool shared = false;                  // --shared: a library or plug-in
@@ -57,13 +58,13 @@ struct Config {
   std::string type = "APPL";
   std::vector<std::string> importFiles;
   std::vector<std::string> searchPaths;
-  uint32_t sizeKB = 2048;           // the partition the program asks for
+  uint32_t sizeKB = 2048;            // the partition the program asks for
   bool sizeGiven = false;            // --size was given
   std::optional<uint32_t> minSizeKB; // the least it accepts: sizeKB if unset
   MemoryOptions memory;              // the C library's memory plan
   uint32_t stack = 0;                // the main thread's stack, 0: the default
   bool stackPaint = false;
-  uint32_t segmentSize = 0;              // --segment-size in bytes, 0: none
+  uint32_t segmentSize = 0;               // --segment-size in bytes, 0: none
   std::vector<std::string> residentGlobs; // --resident
   std::string segmentOrder;               // --segment-order: a file
   bool segmentTrace = false;              // --segment-trace
@@ -103,12 +104,21 @@ struct Ctx {
   std::vector<InputCsect *> tableParts;
   llvm::DenseMap<InputCsect *, std::vector<Symbol *>> tableSlots;
 
+  // The objects whose code is not in memory (ObjFile::textLeftOut): the file
+  // that has it, and where the object starts in that file. The writer reads
+  // it when it writes the program.
+  llvm::DenseMap<const xcoff::ObjFile *, std::pair<llvm::StringRef, uint64_t>>
+      textOf;
+
   void reset() { *this = Ctx(); }
 };
 
 extern Ctx ctx;
 
 void writeResult();
+
+// Read size bytes at offset off of a file. False when it has not as many.
+bool readAt(llvm::sys::fs::file_t fd, void *to, uint64_t size, uint64_t off);
 } // namespace lld::pef
 
 #endif
