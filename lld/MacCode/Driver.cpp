@@ -45,11 +45,11 @@
 //
 //===----------------------------------------------------------------------===//
 
+#include "lld/Common/Driver.h"
 #include "../PEF/MacFile.h"
 #include "../PEF/MemoryPlan.h"
 #include "lld/Common/Args.h"
 #include "lld/Common/CommonLinkerContext.h"
-#include "lld/Common/Driver.h"
 #include "lld/Common/ErrorHandler.h"
 #include "lld/Common/Memory.h"
 #include "lld/Common/Version.h"
@@ -61,7 +61,12 @@
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/Magic.h"
 #include "llvm/Object/Archive.h"
+#include "llvm/Object/Decompressor.h"
 #include "llvm/Object/ELF.h"
+#include "llvm/Option/Arg.h"
+#include "llvm/Option/ArgList.h"
+#include "llvm/Option/OptTable.h"
+#include "llvm/Option/Option.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Endian.h"
 #include "llvm/Support/FileOutputBuffer.h"
@@ -69,17 +74,35 @@
 #include "llvm/Support/Format.h"
 #include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/Path.h"
-#include "llvm/Support/StringSaver.h"
 #include <map>
 #include <optional>
 
 using namespace llvm;
 using namespace llvm::ELF;
 using namespace llvm::object;
+using namespace llvm::opt;
 using namespace llvm::support::endian;
 
 namespace lld::maccode {
 namespace {
+// The options of Options.td and CommonOptions.td.
+enum {
+  OPT_INVALID = 0,
+#define OPTION(...) LLVM_MAKE_OPT_ID(__VA_ARGS__),
+#include "Options.inc"
+#undef OPTION
+};
+
+#define OPTTABLE_CODE
+#include "Options.inc"
+
+class MacCodeOptTable : public opt::OptTable {
+public:
+  MacCodeOptTable() : opt::OptTable(optionTables()) {
+    setDashDashParsing(true); // every argument after "--" is an input
+  }
+};
+
 // The least stack that --stack accepts, and the heap that a program needs at
 // the least, as the C library's start-up has them.
 constexpr uint32_t minStack = 16 * 1024;
@@ -91,10 +114,11 @@ struct Config {
   std::string codeFile;   // the code resource alone
   std::string mapFile;
   std::string debugFile; // the symbols and the DWARF, as ELF
-  std::string name;
+  std::string name;      // these three in Mac OS Roman
   std::string creator = "????";
   std::string type = "APPL";
-  std::string codeResource; // "TYPE,ID", or empty for an application
+  std::string codeResource; // its type, or empty for an application
+  int16_t codeResourceID = 0;
   std::vector<std::string> searchPaths;
   uint32_t sizeKB = 1024;            // the partition the program asks for
   bool sizeGiven = false;            // --size was given
@@ -143,16 +167,22 @@ struct Section {
   std::vector<EhRecord> fdes;
   uint32_t addr = 0;
   bool placed = false;
+  bool retain = false; // SHF_GNU_RETAIN
   bool live = false;
   bool removed = false; // a duplicate COMDAT group, or nothing reaches it
 };
+
+// A symbol's section index has 32 bits here (an object can have more sections
+// than st_shndx can number), and these stand for the reserved values.
+constexpr uint32_t secAbs = 0xffffffff;
+constexpr uint32_t secCommon = 0xfffffffe;
 
 struct Sym {
   StringRef name;
   uint32_t value;
   uint32_t size;
   uint8_t bind;
-  uint16_t shndx;
+  uint32_t shndx; // SHN_UNDEF, secAbs, secCommon or a section
   bool global() const { return bind != STB_LOCAL && !name.empty(); }
 };
 
@@ -166,10 +196,12 @@ struct DebugSection {
 struct Obj {
   std::string path;
   std::vector<DebugSection> debug;
-  std::vector<int> debugByIndex; // by section index; -1: not a DWARF section
-  std::vector<Section *> byIndex; // by section index; null: not loaded
+  std::vector<int> debugByIndex;   // by section index; -1: not a DWARF section
+  std::vector<Section *> byIndex;  // by section index; null: not loaded
+  std::vector<StringRef> secNames; // by section index
   std::vector<Section *> sections; // the loaded ones, in order
   std::vector<Sym> symbols;
+  // The COMDAT groups: the index of the signature symbol, and the sections.
   std::vector<std::pair<uint32_t, std::vector<uint32_t>>> groups;
 
   // The section with this index, if it is (still) part of the link.
@@ -250,8 +282,9 @@ std::optional<MemoryBufferRef> readFile(StringRef path) {
 }
 
 bool isELF32BE(StringRef b) {
-  return b.size() >= 52 && b.starts_with("\x7f"
-                                         "ELF") &&
+  return b.size() >= 52 &&
+         b.starts_with("\x7f"
+                       "ELF") &&
          b[4] == ELFCLASS32 && b[5] == ELFDATA2MSB;
 }
 
@@ -324,11 +357,17 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
   o->path = path.str();
   o->byIndex.resize(shdrs.size());
   o->debugByIndex.assign(shdrs.size(), -1);
-  const ELFT::Shdr *symtab = nullptr;
+  const ELFT::Shdr *symtab = nullptr, *symtabShndx = nullptr;
   for (size_t i = 0; i < shdrs.size(); ++i) {
     const ELFT::Shdr &h = shdrs[i];
+    auto secNameOr = f.getSectionName(h);
+    if (!secNameOr)
+      return fail(secNameOr.takeError());
+    o->secNames.push_back(*secNameOr);
     if (h.sh_type == SHT_SYMTAB)
       symtab = &h;
+    if (h.sh_type == SHT_SYMTAB_SHNDX)
+      symtabShndx = &h;
     if (h.sh_type == SHT_GROUP) {
       auto dOr = f.getSectionContents(h);
       if (!dOr)
@@ -351,8 +390,20 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
         auto dOr = f.getSectionContents(h);
         if (!dOr)
           return fail(dOr.takeError());
+        ArrayRef<uint8_t> data = *dOr;
+        if (h.sh_flags & SHF_COMPRESSED) {
+          Expected<Decompressor> dec = Decompressor::create(
+              *nameOr, toStringRef(data), /*IsLE=*/false, /*Is64Bit=*/false);
+          if (!dec)
+            return fail(dec.takeError());
+          size_t size = dec->getDecompressedSize();
+          auto *out = lld::bAlloc().Allocate<uint8_t>(size);
+          if (Error e = dec->decompress({out, size}))
+            return fail(std::move(e));
+          data = {out, size};
+        }
         o->debugByIndex[i] = o->debug.size();
-        o->debug.push_back({*nameOr, *dOr, {}});
+        o->debug.push_back({*nameOr, data, {}});
       }
       continue;
     }
@@ -369,6 +420,9 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
     s->name = *nameOr;
     s->size = h.sh_size;
     s->align = std::max<uint32_t>(h.sh_addralign, 1);
+    // Resource records are for the tool that runs the linker, which puts them
+    // in the resource fork. Rust marks them so that they stay in the object.
+    s->retain = (h.sh_flags & SHF_GNU_RETAIN) && s->name != ".mac_rsrc";
     if (h.sh_flags & SHF_EXECINSTR)
       s->kind = Kind::Text;
     else if (h.sh_type == SHT_NOBITS)
@@ -396,7 +450,30 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
     auto strOr = f.getStringTableForSymtab(*symtab);
     if (!strOr)
       return fail(strOr.takeError());
+    ArrayRef<ELFT::Word> shndxTable;
+    if (symtabShndx) {
+      auto tOr = f.getSHNDXTable(*symtabShndx, shdrs);
+      if (!tOr)
+        return fail(tOr.takeError());
+      shndxTable = *tOr;
+    }
     for (const ELFT::Sym &sym : *symsOr) {
+      uint32_t shndx = sym.st_shndx;
+      if (shndx == SHN_ABS) {
+        shndx = secAbs;
+      } else if (shndx == SHN_COMMON) {
+        shndx = secCommon;
+      } else {
+        auto idxOr = f.getSectionIndex(sym, *symsOr, shndxTable);
+        if (!idxOr)
+          return fail(idxOr.takeError());
+        if (shndx >= SHN_LORESERVE && shndx != SHN_XINDEX) {
+          error(path + ": a symbol has the reserved section index 0x" +
+                utohexstr(shndx, true));
+          return nullptr;
+        }
+        shndx = *idxOr;
+      }
       StringRef name;
       if (sym.st_name) {
         auto nOr = sym.getName(*strOr);
@@ -404,8 +481,8 @@ Obj *readObject(StringRef path, MemoryBufferRef mb) {
           return fail(nOr.takeError());
         name = *nOr;
       }
-      o->symbols.push_back({name, sym.st_value, sym.st_size, sym.getBinding(),
-                            sym.st_shndx});
+      o->symbols.push_back(
+          {name, sym.st_value, sym.st_size, sym.getBinding(), shndx});
     }
   }
 
@@ -473,120 +550,111 @@ private:
   uint64_t kindStart[5] = {};
 };
 
+// Read the command line into ctx.arg. Gives false when there is nothing to
+// link.
 bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
-  BumpPtrAllocator alloc;
-  StringSaver saver(alloc);
-  SmallVector<const char *, 64> args(argsArr.begin() + 1, argsArr.end());
-  cl::ExpansionContext ectx(saver.getAllocator(), cl::TokenizeGNUCommandLine);
-  if (Error e = ectx.expandResponseFiles(args)) {
+  SmallVector<const char *, 64> argv(argsArr.begin() + 1, argsArr.end());
+  cl::ExpansionContext ectx(saver().getAllocator(), cl::TokenizeGNUCommandLine);
+  if (Error e = ectx.expandResponseFiles(argv)) {
     error(toString(std::move(e)));
     return false;
   }
-  std::vector<std::string> owned(args.begin(), args.end());
+  MacCodeOptTable table;
+  unsigned missingIndex, missingCount;
+  opt::InputArgList args = table.ParseArgs(argv, missingIndex, missingCount);
+  if (missingCount)
+    error("missing argument to " + StringRef(args.getArgString(missingIndex)));
+  // The table skips an empty argument (a variable that is not set), and a link
+  // without that input can seem to work.
+  for (const char *arg : argv)
+    if (!*arg && llvm::none_of(args, [&](const opt::Arg *a) {
+          return llvm::is_contained(a->getValues(), arg);
+        }))
+      error("an argument is empty: an input needs a name");
+  for (const opt::Arg *a : args.filtered(OPT_UNKNOWN)) {
+    std::string s = a->getAsString(args), nearest;
+    if (table.findNearest(s, nearest) > 1)
+      error("unknown argument '" + s + "'");
+    else
+      error("unknown argument '" + s + "', did you mean '" + nearest + "'");
+  }
+  if (args.hasArg(OPT_help)) {
+    table.printHelp(outs(), "code-ld [options] file...",
+                    "LLD linker for classic Mac OS on 68k");
+    return false;
+  }
+  if (args.hasArg(OPT_v, OPT_version)) {
+    message(getLLDVersion() + " (classic Mac OS 68k linker)");
+    if (args.hasArg(OPT_version))
+      return false;
+  }
 
   Config &c = ctx.arg;
-  for (size_t i = 0; i < owned.size(); ++i) {
-    StringRef a = owned[i];
-    // Give the value of an option written as "--opt value", "--opt=value"
-    // or, for a single letter, "-oValue".
-    auto value = [&](StringRef opt) -> std::optional<std::string> {
-      if (a == opt) {
-        if (i + 1 >= owned.size()) {
-          error("missing argument to " + opt);
-          return std::string();
-        }
-        return owned[++i];
-      }
-      if (opt.starts_with("--")) {
-        if (a.starts_with(opt) && a.size() > opt.size() &&
-            a[opt.size()] == '=')
-          return a.substr(opt.size() + 1).str();
-        return std::nullopt;
-      }
-      if (a.starts_with(opt))
-        return a.substr(opt.size()).str();
-      return std::nullopt;
-    };
-    // The C library's memory plan: --pool, --threads, ...
-    auto memoryOption = [&] {
-      for (StringRef opt : pef::memoryOptionNames) {
-        if (std::optional<std::string> v = value(opt)) {
-          pef::setMemoryOption(opt, *v, c.memory);
-          return true;
-        }
-      }
-      return false;
-    };
-
-    if (a == "--version" || a == "-v") {
-      message(getLLDVersion() + " (classic Mac OS 68k linker)");
-      if (a == "--version")
-        return false;
-      continue;
-    }
-    if (a == "--verbose") {
-      c.verbose = true;
-    } else if (a == "--background-only") {
-      c.backgroundOnly = true;
-    } else if (a == "--gc-sections") {
-      c.gc = true;
-    } else if (a == "--no-gc-sections") {
-      c.gc = false;
-    } else if (a == "--stack-paint") {
-      c.stackPaint = true;
-    } else if (auto v = value("--name")) {
-      c.name = *v;
-    } else if (auto v = value("--creator")) {
-      c.creator = *v;
-    } else if (auto v = value("--type")) {
-      c.type = *v;
-    } else if (auto v = value("--code-resource")) {
-      c.codeResource = *v;
-    } else if (auto v = value("--code")) {
-      c.codeFile = *v;
-    } else if (auto v = value("--map")) {
-      c.mapFile = *v;
-    } else if (auto v = value("--debug-file")) {
-      c.debugFile = *v;
-    } else if (auto v = value("--size")) {
-      if (StringRef(*v).getAsInteger(10, c.sizeKB) || c.sizeKB > 0x3fffff)
-        error("bad memory partition size in " + a);
-      c.sizeGiven = true;
-    } else if (auto v = value("--min-size")) {
-      uint32_t kb;
-      if (StringRef(*v).getAsInteger(10, kb) || kb > 0x3fffff)
-        error("bad memory partition size in " + a);
-      else
-        c.minSizeKB = kb;
-    } else if (auto v = value("--stack")) {
-      if (StringRef(*v).getAsInteger(10, c.stack))
-        error("bad stack size in " + a);
-    } else if (memoryOption()) {
-    } else if (a.starts_with("--")) {
-      warn("ignoring unknown option " + a);
-    } else if (auto v = value("-o")) {
-      c.outputFile = *v;
-    } else if (auto v = value("-L")) {
-      c.searchPaths.push_back(*v);
-    } else if (auto v = value("-l")) {
-      inputs.push_back("-l" + *v);
-    } else if (a.starts_with("-")) {
-      warn("ignoring unknown option " + a);
-    } else {
-      inputs.push_back(a.str());
-    }
+  c.verbose = args.hasArg(OPT_verbose);
+  c.backgroundOnly = args.hasArg(OPT_background_only);
+  c.gc = args.hasFlag(OPT_gc_sections, OPT_no_gc_sections, true);
+  c.stackPaint = args.hasArg(OPT_stack_paint);
+  c.outputFile = args.getLastArgValue(OPT_o);
+  c.mapFile = args.getLastArgValue(OPT_map);
+  c.debugFile = args.getLastArgValue(OPT_debug_file);
+  c.creator = pef::macRomanOption("--creator",
+                                  args.getLastArgValue(OPT_creator, "????"));
+  c.type =
+      pef::macRomanOption("--type", args.getLastArgValue(OPT_type, "APPL"));
+  c.searchPaths = args.getAllArgValues(OPT_L);
+  c.codeFile = args.getLastArgValue(OPT_code_out);
+  if (const opt::Arg *a = args.getLastArg(OPT_code_resource)) {
+    auto [type, id] = StringRef(a->getValue()).split(',');
+    c.codeResource = pef::fourCC(pef::macRomanOption("--code-resource", type));
+    int64_t n;
+    if (id.trim().getAsInteger(10, n))
+      error("--code-resource needs TYPE,ID");
+    else if (!isInt<16>(n))
+      error("--code-resource: the ID must be from -32768 to 32767");
+    else
+      c.codeResourceID = n;
   }
+  for (const opt::Arg *a : args.filtered(OPT_size)) {
+    uint32_t kb;
+    if (StringRef(a->getValue()).getAsInteger(10, kb) || kb > 0x3fffff)
+      error("--size " + StringRef(a->getValue()) +
+            ": bad memory partition size");
+    else
+      c.sizeKB = kb;
+    c.sizeGiven = true;
+  }
+  for (const opt::Arg *a : args.filtered(OPT_min_size)) {
+    uint32_t kb;
+    if (StringRef(a->getValue()).getAsInteger(10, kb) || kb > 0x3fffff)
+      error("--min-size " + StringRef(a->getValue()) +
+            ": bad memory partition size");
+    else
+      c.minSizeKB = kb;
+  }
+  for (const opt::Arg *a : args.filtered(OPT_stack))
+    if (StringRef(a->getValue()).getAsInteger(10, c.stack))
+      error("--stack " + StringRef(a->getValue()) + ": bad stack size");
+  for (const opt::Arg *a : args.filtered(OPT_grp_memory))
+    pef::setMemoryOption(a->getOption().getPrefixedName(), a->getValue(),
+                         c.memory);
+  for (const opt::Arg *a : args.filtered(OPT_INPUT, OPT_l))
+    inputs.push_back((a->getOption().matches(OPT_l) ? "-l" : "") +
+                     std::string(a->getValue()));
   if (errorCount())
     return false;
   if (c.outputFile.empty() && c.codeFile.empty()) {
     error("no output file: give -o or --code");
     return false;
   }
-  if (inputs.empty()) {
+  pef::checkOutputPaths({{"-o", c.outputFile},
+                         {"--code", c.codeFile},
+                         {"--map", c.mapFile},
+                         {"--debug-file", c.debugFile}});
+  if (!c.outputFile.empty())
+    c.name = pef::macFileName(args.getLastArgValue(OPT_name), c.outputFile);
+  if (inputs.empty())
     error("no input files");
-    return false;
-  }
-  return true;
+  return errorCount() == 0;
 }
 
 void LinkerDriver::addObject(Obj *o) {
@@ -614,6 +682,7 @@ void LinkerDriver::addFile(StringRef path) {
     return;
   }
   Error err = Error::success();
+  bool foreign = false;
   for (const Archive::Child &child : (*aOr)->children(err)) {
     Expected<MemoryBufferRef> member = child.getMemoryBufferRef();
     if (!member) {
@@ -622,9 +691,22 @@ void LinkerDriver::addFile(StringRef path) {
     }
     // Other members, such as the metadata of a Rust library, are not for
     // the linker.
-    if (isELF32BE(member->getBuffer()))
-      pool.push_back({(path + "(" + member->getBufferIdentifier() + ")").str(),
-                      *member});
+    std::string label =
+        (path + "(" + member->getBufferIdentifier() + ")").str();
+    file_magic magic = identify_magic(member->getBuffer());
+    if (isELF32BE(member->getBuffer())) {
+      pool.push_back({label, *member});
+    } else if (magic == file_magic::bitcode ||
+               magic == file_magic::elf_relocatable ||
+               magic == file_magic::macho_object ||
+               magic == file_magic::coff_object ||
+               magic == file_magic::xcoff_object_32 ||
+               magic == file_magic::xcoff_object_64) {
+      if (!foreign)
+        warn(label + ": not a 32-bit big-endian ELF file; it and other such "
+                     "members are not linked");
+      foreign = true;
+    }
   }
   if (err)
     error(path + ": " + toString(std::move(err)));
@@ -649,6 +731,9 @@ void LinkerDriver::addLibrary(StringRef name) {
 // together, each time from the first one: members may refer to each other in
 // any order, and a symbol that two archives define (memcpy in the C library
 // and in the runtime library) comes from the first.
+//
+// Unlike in the ELF linker, a weak reference links a member too: the C
+// library refers so to parts of itself that a program gets when they exist.
 void LinkerDriver::selectMembers() {
   for (bool changed = true; changed;) {
     changed = false;
@@ -680,7 +765,14 @@ void LinkerDriver::dropDuplicateGroups() {
   StringSet<> seen;
   for (Obj *o : ctx.objs) {
     for (auto &[symIdx, members] : o->groups) {
-      StringRef sig = symIdx < o->symbols.size() ? o->symbols[symIdx].name : "";
+      StringRef sig;
+      if (symIdx < o->symbols.size()) {
+        const Sym &s = o->symbols[symIdx];
+        sig = s.name;
+        // The symbol of a section has no name: the section's is meant.
+        if (sig.empty() && s.shndx < o->secNames.size())
+          sig = o->secNames[s.shndx];
+      }
       if (seen.insert(sig).second)
         continue;
       for (uint32_t i : members)
@@ -693,14 +785,22 @@ void LinkerDriver::dropDuplicateGroups() {
 // Choose the definition of each global name. A strong definition replaces a
 // weak one; two strong ones are an error. A symbol in a section that was
 // removed (a duplicate COMDAT group) is left out, since the kept copy
-// defines it too.
+// defines it too. So is a weak definition of a common symbol, which is the
+// stronger of the two in ELF.
 bool LinkerDriver::makeSymbolTable() {
+  StringSet<> commons;
+  for (Obj *o : ctx.objs)
+    for (const Sym &sym : o->symbols)
+      if (sym.bind == STB_GLOBAL && sym.shndx == secCommon)
+        commons.insert(sym.name);
   for (Obj *o : ctx.objs) {
     for (const Sym &sym : o->symbols) {
-      if (!sym.global() || sym.shndx == SHN_UNDEF || sym.shndx == SHN_COMMON)
+      if (!sym.global() || sym.shndx == SHN_UNDEF || sym.shndx == secCommon)
+        continue;
+      if (sym.bind == STB_WEAK && commons.contains(sym.name))
         continue;
       Section *sec = nullptr;
-      if (sym.shndx != SHN_ABS) {
+      if (sym.shndx != secAbs) {
         sec = o->section(sym.shndx);
         if (!sec)
           continue;
@@ -736,9 +836,10 @@ Section *LinkerDriver::target(const Obj &o, uint32_t symIdx) {
 }
 
 // Mark the sections the program reaches and remove the others. The roots are
-// __start and the constructor and destructor tables (without --gc-sections,
-// every section). A frame description is kept when its function is, and then
-// keeps its LSDA and its CIE, with the personality function.
+// __start, the constructor and destructor tables and the sections that ask to
+// stay (without --gc-sections, every section). A frame description is kept when
+// its function is, and then keeps its LSDA and its CIE, with the personality
+// function.
 void LinkerDriver::collectGarbage() {
   std::vector<Section *> work;
   auto mark = [&](Section *s) {
@@ -750,7 +851,7 @@ void LinkerDriver::collectGarbage() {
   for (Obj *o : ctx.objs)
     for (Section *s : o->sections)
       if (!s->removed &&
-          (!ctx.arg.gc || s->name.starts_with(".init_array") ||
+          (!ctx.arg.gc || s->retain || s->name.starts_with(".init_array") ||
            s->name.starts_with(".fini_array") ||
            s->name.starts_with(".preinit_array") || s->name == ".text.__start"))
         mark(s);
@@ -803,7 +904,9 @@ void LinkerDriver::collectGarbage() {
         s->removed = true;
         continue;
       }
-      if (s->fdes.empty())
+      // (A section that holds only the terminator, as crtend.o has, becomes
+      // empty: the linker writes one terminator after all of them.)
+      if (s->name != ".eh_frame")
         continue;
       // Keep only the live records. The CIE pointer of an FDE is the
       // distance back to its CIE, so it is computed again, and the
@@ -911,12 +1014,13 @@ bool LinkerDriver::layout() {
         place(s, true);
     });
     if (kind == Kind::Rodata) {
-      // Every .eh_frame in one piece, and a zero word that ends it.
+      // Every .eh_frame in one piece, and a zero word that ends it. Zeros
+      // between the pieces would end it too, so there is no other alignment.
       pos = alignUp(pos, 4);
       ehStart = pos;
       each([&](Section *s) {
         if (s->name == ".eh_frame" && !s->placed)
-          place(s, true);
+          place(s, false);
       });
       ehEnd = pos;
       pos += 4;
@@ -953,16 +1057,27 @@ bool LinkerDriver::layout() {
   std::map<StringRef, std::pair<uint32_t, uint32_t>> commons;
   for (Obj *o : ctx.objs) {
     for (const Sym &s : o->symbols) {
-      if (!s.global() || s.shndx != SHN_COMMON)
+      if (!s.global() || s.shndx != secCommon)
         continue;
       auto it = commons.try_emplace(s.name, 0, 1).first;
       it->second.first = std::max(it->second.first, s.size);
       it->second.second = std::max(it->second.second, s.value);
     }
   }
+  // LLVM gives large arrays an alignment of 16 of its own accord. More than
+  // that is something the program asked for.
+  bool warned = false;
+  auto checkAlign = [&](const Twine &what, uint32_t align, uint32_t size) {
+    if (align <= 16 || !size || warned)
+      return;
+    warned = true;
+    warn(what + " needs an alignment of " + Twine(align) +
+         " bytes, but Mac OS aligns a code resource to 4 at the most");
+  };
   for (auto &[name, c] : commons) {
     if (ctx.value(name))
       continue;
+    checkAlign("the common symbol " + name, c.second, c.first);
     pos = alignUp(pos, c.second);
     ctx.setValue(name, true, pos);
     pos += c.first;
@@ -977,9 +1092,12 @@ bool LinkerDriver::layout() {
   ctx.setValue("__reloc_table", false, pos);
   kindStart[4] = pos;
   image.assign(pos, 0);
-  for (Section *s : placed)
-    if (s->kind != Kind::Bss && s->size)
-      memcpy(&image[s->addr], s->data.data(), s->size);
+  // (An executable section without contents is in the text, and stays zero.)
+  for (Section *s : placed) {
+    if (!s->data.empty())
+      memcpy(&image[s->addr], s->data.data(), s->data.size());
+    checkAlign(s->obj->path + ": " + s->name, s->align, s->size);
+  }
   return true;
 }
 
@@ -1014,7 +1132,7 @@ bool LinkerDriver::applyRelocs() {
                   o->path);
             return false;
           }
-        } else if (sym.shndx == SHN_ABS) {
+        } else if (sym.shndx == secAbs) {
           rel = false;
           value = sym.value;
         } else {
@@ -1028,14 +1146,15 @@ bool LinkerDriver::applyRelocs() {
           value = (uint64_t)t->addr + sym.value;
         }
         uint64_t at = (uint64_t)s->addr + r.off;
-        unsigned width = r.type == R_68K_32 || r.type == R_68K_PC32 ||
-                                 r.type == R_68K_PLT32
-                             ? 4
-                             : r.type == R_68K_16 || r.type == R_68K_PC16 ||
-                                       r.type == R_68K_PLT16
-                                   ? 2
-                                   : 1;
-        if (s->kind == Kind::Bss || at + width > image.size()) {
+        unsigned width =
+            r.type == R_68K_32 || r.type == R_68K_PC32 || r.type == R_68K_PLT32
+                ? 4
+            : r.type == R_68K_16 || r.type == R_68K_PC16 ||
+                    r.type == R_68K_PLT16
+                ? 2
+                : 1;
+        if (s->kind == Kind::Bss || r.off > s->size ||
+            width > s->size - r.off) {
           error(where() + ": relocation outside the section's contents");
           return false;
         }
@@ -1053,7 +1172,11 @@ bool LinkerDriver::applyRelocs() {
             error(where() + ": 16-bit or 8-bit absolute address");
             return false;
           }
-          if (r.type == R_68K_16 ? !isInt<16>(S) : !isInt<8>(S)) {
+          // A symbol's value has 32 bits, and may stand for a negative
+          // number. The field can hold it with or without a sign.
+          S = (int32_t)S;
+          if (r.type == R_68K_16 ? !isInt<16>(S) && !isUInt<16>(S)
+                                 : !isInt<8>(S) && !isUInt<8>(S)) {
             error(where() + ": value does not fit the relocation");
             return false;
           }
@@ -1068,6 +1191,17 @@ bool LinkerDriver::applyRelocs() {
         case R_68K_PLT32:
         case R_68K_PLT16:
         case R_68K_PLT8: {
+          if (!rel && sym.global() && !ctx.value(sym.name)) {
+            // The code tests the function's address first, so it must be 0
+            // there. Only code that takes the address in 32 bits gets that.
+            // (The SDK's macapp.py compiles again with -mcmodel=large when it
+            // finds "16-bit PC-relative" in the message.)
+            error(where() + ": " + Twine(8 * width) +
+                  "-bit PC-relative reference to undefined weak symbol " +
+                  sym.name +
+                  (width == 2 ? ": compile with -mcmodel=large" : ""));
+            return false;
+          }
           if (!rel) {
             error(where() + ": PC-relative reference to absolute " + sym.name);
             return false;
@@ -1127,8 +1261,8 @@ bool LinkerDriver::setStack() {
   Value *v = ctx.value(stackConfig);
   if (!v || !v->rel) {
     if (c.stack || c.stackPaint) {
-      error("--stack and --stack-paint need the C library (its " +
-            stackConfig + "), which sets the stack at start-up");
+      error("--stack and --stack-paint need the C library (its " + stackConfig +
+            "), which sets the stack at start-up");
       return false;
     }
     return true;
@@ -1166,7 +1300,10 @@ bool LinkerDriver::setMemoryPlan() {
 }
 
 // Stop when the partition and stack options cannot work: the Segment Loader
-// loads the whole image into the partition, beside the stack and the heap.
+// loads the whole image into the partition, beside the stack and the heap. A
+// partition that has room for the image but not for the least heap is an error
+// for a program that says how it uses the partition (the options for that, or
+// the C library's structures), and else a warning.
 bool LinkerDriver::checkMemory() {
   const Config &c = ctx.arg;
   if (!c.codeResource.empty())
@@ -1190,14 +1327,22 @@ bool LinkerDriver::checkMemory() {
   uint64_t need = (uint64_t)image.size() + c.stack + minHeap;
   if (need <= (uint64_t)least * 1024)
     return true;
-  error("a partition of " + Twine(least) + " KiB cannot hold the program (" +
-        Twine(image.size()) + " bytes), " +
-        (c.stack ? "the stack (" + Twine(c.stack) + " bytes) and " : Twine()) +
-        Twine(minHeap / 1024) +
-        " KiB of heap: give --size (and --min-size) of at least " +
-        Twine((need + 1023) / 1024) + " KiB" +
-        (c.stack ? ", or a smaller --stack" : ""));
-  return false;
+  auto has = [](StringRef name) {
+    Value *v = ctx.value(name);
+    return v && v->rel;
+  };
+  bool strict = c.minSizeKB || c.stack ||
+                image.size() > (uint64_t)least * 1024 || has(stackConfig) ||
+                has(pef::memoryConfigName);
+  auto report = [&](const Twine &msg) { strict ? error(msg) : warn(msg); };
+  report("a partition of " + Twine(least) + " KiB cannot hold the program (" +
+         Twine(image.size()) + " bytes), " +
+         (c.stack ? "the stack (" + Twine(c.stack) + " bytes) and " : Twine()) +
+         Twine(minHeap / 1024) + " KiB of heap: give --size " +
+         (c.minSizeKB ? "and --min-size " : "") + "of at least " +
+         Twine((need + 1023) / 1024) + " KiB" +
+         (c.stack ? ", or a smaller --stack" : ""));
+  return !strict;
 }
 
 void writeFile(StringRef path, ArrayRef<uint8_t> bytes) {
@@ -1241,13 +1386,20 @@ std::vector<uint8_t> LinkerDriver::makeDebugFile() {
   static constexpr StringLiteral kindNames[] = {".text", ".rodata", ".data",
                                                 ".bss"};
   for (int k = 0; k < 4; ++k) {
-    Out s{kindNames[k], k == 3 ? SHT_NOBITS : SHT_PROGBITS,
+    Out s{kindNames[k],
+          k == 3 ? SHT_NOBITS : SHT_PROGBITS,
           SHF_ALLOC | (k == 0 ? SHF_EXECINSTR : 0) | (k >= 2 ? SHF_WRITE : 0),
           (uint32_t)(debugBase + kindStart[k]),
-          (uint32_t)(kindStart[k + 1] - kindStart[k]), k == 0 ? 2u : 4u, {}};
+          (uint32_t)(kindStart[k + 1] - kindStart[k]),
+          k == 0 ? 2u : 4u,
+          {}};
     if (k != 3)
       s.body.assign(image.begin() + kindStart[k],
                     image.begin() + kindStart[k + 1]);
+    // The part starts where the one before it ends, which need not be aligned
+    // as its first section asks.
+    while (s.addr & (s.align - 1))
+      s.align /= 2;
     secs.push_back(std::move(s));
   }
   // The section of an address in the image.
@@ -1298,7 +1450,7 @@ std::vector<uint8_t> LinkerDriver::makeDebugFile() {
         if (sym.global()) {
           if (Value *val = ctx.value(sym.name))
             v = (val->rel ? debugBase : 0) + val->value + r.addend;
-        } else if (sym.shndx == SHN_ABS) {
+        } else if (sym.shndx == secAbs) {
           v = sym.value + r.addend;
         } else if (sym.shndx < o->debugByIndex.size() &&
                    o->debugByIndex[sym.shndx] >= 0) {
@@ -1323,7 +1475,7 @@ std::vector<uint8_t> LinkerDriver::makeDebugFile() {
     for (const Sym &sym : o->symbols) {
       if (sym.name.empty() || sym.global() || sym.name.starts_with(".L"))
         continue;
-      Section *t = sym.shndx < SHN_LORESERVE ? o->section(sym.shndx) : nullptr;
+      Section *t = o->section(sym.shndx);
       if (!t || !t->placed)
         continue;
       uint64_t addr = (uint64_t)t->addr + sym.value;
@@ -1335,8 +1487,8 @@ std::vector<uint8_t> LinkerDriver::makeDebugFile() {
     const Def *d = ctx.def(v.name);
     uint32_t size = d && d->sym ? d->sym->size : 0;
     if (v.rel)
-      globals.push_back({v.name, (uint32_t)(debugBase + v.value), size,
-                         sectionOf(v.value)});
+      globals.push_back(
+          {v.name, (uint32_t)(debugBase + v.value), size, sectionOf(v.value)});
     else
       globals.push_back({v.name, (uint32_t)v.value, size, SHN_ABS});
   }
@@ -1374,7 +1526,12 @@ std::vector<uint8_t> LinkerDriver::makeDebugFile() {
   uint32_t shstrOff = shstr.size();
   shstr += ".shstrtab";
   shstr.push_back('\0');
-  Out names{".shstrtab", SHT_STRTAB, 0, 0, 0, 1,
+  Out names{".shstrtab",
+            SHT_STRTAB,
+            0,
+            0,
+            0,
+            1,
             std::vector<uint8_t>(shstr.begin(), shstr.end())};
   names.nameOff = shstrOff;
   secs.push_back(std::move(names));
@@ -1408,8 +1565,9 @@ std::vector<uint8_t> LinkerDriver::makeDebugFile() {
   }
   std::vector<uint8_t> out(shoff + 40 * secs.size());
   uint8_t *p = out.data();
-  memcpy(p, "\x7f"
-            "ELF",
+  memcpy(p,
+         "\x7f"
+         "ELF",
          4);
   p[4] = ELFCLASS32;
   p[5] = ELFDATA2MSB;
@@ -1418,7 +1576,7 @@ std::vector<uint8_t> LinkerDriver::makeDebugFile() {
   write16be(p + 18, EM_68K);
   write32be(p + 20, EV_CURRENT);
   write32be(p + 24, debugBase); // __start
-  write32be(p + 28, 52); // the program header
+  write32be(p + 28, 52);        // the program header
   write32be(p + 32, shoff);
   write16be(p + 40, 52);
   write16be(p + 42, 32);
@@ -1463,15 +1621,9 @@ void LinkerDriver::writeOutput() {
   std::string what;
   if (!c.codeResource.empty()) {
     // One code resource: the image itself, with __start at offset 0.
-    auto [type, idText] = StringRef(c.codeResource).split(',');
-    int16_t id;
-    if (idText.trim().getAsInteger(10, id)) {
-      error("--code-resource needs TYPE,ID");
-      return;
-    }
     code = image;
-    resources.push_back({pef::fourCC(type), id, code});
-    what = c.codeResource;
+    resources.push_back({c.codeResource, c.codeResourceID, code});
+    what = c.codeResource + "," + std::to_string(c.codeResourceID);
   } else {
     // CODE 0: the sizes above and below A5, the jump table's size and
     // offset, then its one entry: offset in the segment, "move.w #1,-(sp)",
@@ -1491,24 +1643,21 @@ void LinkerDriver::writeOutput() {
     code.insert(code.end(), image.begin(), image.end());
     resources.push_back({"CODE", 0, code0});
     resources.push_back({"CODE", 1, code});
-    resources.push_back(
-        {"SIZE", -1,
-         pef::makeSize(c.sizeKB, c.minSizeKB.value_or(c.sizeKB),
-                       c.backgroundOnly)});
+    resources.push_back({"SIZE", -1,
+                         pef::makeSize(c.sizeKB, c.minSizeKB.value_or(c.sizeKB),
+                                       c.backgroundOnly)});
     what = "CODE 1";
   }
 
-  if (!c.codeFile.empty())
-    writeFile(c.codeFile, code);
+  std::vector<uint8_t> macFile;
   if (!c.outputFile.empty()) {
-    std::string name = c.name;
-    if (name.empty())
-      name = sys::path::stem(c.outputFile).str();
-    writeFile(c.outputFile,
-              pef::makeMacBinary(name, pef::fourCC(c.type),
-                                 pef::fourCC(c.creator), {},
-                                 pef::makeResourceFork(resources)));
+    macFile = pef::makeMacBinary(c.name, c.type, c.creator, {},
+                                 pef::makeResourceFork(resources));
+    if (errorCount())
+      return;
   }
+
+  // The program comes last: when another output fails, there is none.
   if (!c.debugFile.empty()) {
     std::vector<uint8_t> debug = makeDebugFile();
     if (errorCount())
@@ -1532,6 +1681,14 @@ void LinkerDriver::writeOutput() {
       os << format("%08llx ", (unsigned long long)v->value)
          << (v->rel ? 'r' : 'a') << ' ' << v->name << '\n';
   }
+  if (errorCount())
+    return;
+  if (!c.codeFile.empty())
+    writeFile(c.codeFile, code);
+  if (!c.outputFile.empty() && !errorCount())
+    writeFile(c.outputFile, macFile);
+  if (errorCount())
+    return;
   if (c.verbose)
     message(Twine(code.size()) + " bytes in " + what);
 }

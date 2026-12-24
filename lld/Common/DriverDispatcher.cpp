@@ -33,8 +33,8 @@ static Flavor getFlavor(StringRef s) {
       .CasesLower({"ld", "ld.lld", "gnu"}, Gnu)
       .CasesLower({"wasm", "ld-wasm"}, Wasm)
       .CasesLower({"xcoff", "ld-xcoff"}, Xcoff)
-      .CasesLower({"pef", "ld-pef"}, Pef)
-      .CasesLower({"maccode", "code"}, MacCode)
+      .CasesLower({"pef", "pef-ld"}, Pef)
+      .CasesLower({"maccode", "code-ld"}, MacCode)
       .CaseLower("link", WinLink)
       .CasesLower({"ld64", "ld64.lld", "darwin"}, Darwin)
       .Default(Invalid);
@@ -93,9 +93,15 @@ static Flavor parseProgname(StringRef progname) {
   // Progname may be something like "lld-gnu". Parse it.
   SmallVector<StringRef, 3> v;
   progname.split(v, "-");
-  for (StringRef s : v)
-    if (Flavor f = getFlavor(s))
+  for (size_t i = 0; i < v.size(); ++i) {
+    // "code" is too common a word to be a flavor by itself, and "ld" would make
+    // code-ld the GNU linker.
+    if (v[i].equals_insensitive("code") && i + 1 < v.size() &&
+        v[i + 1].equals_insensitive("ld"))
+      return MacCode;
+    if (Flavor f = getFlavor(v[i]))
       return f;
+  }
   return Invalid;
 }
 
@@ -123,7 +129,8 @@ parseFlavorWithoutMinGW(llvm::SmallVectorImpl<const char *> &argsV) {
   if (f == Invalid) {
     err("lld is a generic driver.\n"
         "Invoke ld.lld (Unix), ld64.lld (macOS), lld-link (Windows), wasm-ld"
-        " (WebAssembly), xcoff-ld (AIX), pef-ld, code-ld (classic Mac OS) instead");
+        " (WebAssembly), xcoff-ld (AIX), pef-ld, code-ld (classic Mac OS) "
+        "instead");
     return Invalid;
   }
   return f;

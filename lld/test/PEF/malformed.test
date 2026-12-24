@@ -1,0 +1,195 @@
+# Objects that no compiler makes: errors, not crashes or a damaged program.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+
+## A relocation at the last two bytes of a csect.
+# RUN: yaml2obj obj.yaml -DVADDR=6 -o end.o
+# RUN: not pef-ld -o a.bin end.o 2>&1 | FileCheck %s --check-prefix=END
+# END: error: end.o: relocation at 0x6 is outside csect data
+
+## A csect that starts before its section.
+# RUN: yaml2obj obj.yaml -DDATASEC=8 -o below.o
+# RUN: not pef-ld -o a.bin below.o 2>&1 | FileCheck %s --check-prefix=BELOW
+# BELOW: error: below.o: csect data is out of bounds
+
+## More auxiliary entries than the symbol table has.
+# RUN: yaml2obj obj.yaml -DNSYMS=3 -o aux.o
+# RUN: not pef-ld -o a.bin aux.o 2>&1 | FileCheck %s --check-prefix=AUX
+# AUX: error: aux.o: the auxiliary entries of csect symbol "main" with index 2 go past the end of the symbol table
+
+## A word from which a symbol is subtracted, and to which none is added.
+# RUN: yaml2obj obj.yaml -DTYPE=1 -o neg.o
+# RUN: not pef-ld -o a.bin neg.o 2>&1 | FileCheck %s --check-prefix=NEG
+# NEG: error: neg.o: data+0x4: a symbol is subtracted from a word that is not a pointer
+
+## R_REF only keeps its target, and changes nothing.
+# RUN: yaml2obj obj.yaml -DTYPE=0xF -DINFO=0 -o ref.o
+# RUN: pef-ld -o a.bin --pef a.pef ref.o
+# RUN: %python %S/Inputs/pefdump.py a.pef | FileCheck %s --check-prefix=REF
+# REF: main 1
+# REF-NOT: word
+
+## Two pointers that overlap, or at one address.
+# RUN: yaml2obj two.yaml -DSECOND=2 -o over.o
+# RUN: not pef-ld -o a.bin over.o 2>&1 | FileCheck %s --check-prefix=OVER
+# OVER: error: two pointers overlap at data+0x2
+# RUN: yaml2obj two.yaml -DSECOND=0 -o twice.o
+# RUN: not pef-ld -o a.bin twice.o 2>&1 | FileCheck %s --check-prefix=TWICE
+# TWICE: error: twice.o: main+0x0: two pointers in one place
+
+## A branch to an address after a function's start, in another object.
+# RUN: yaml2obj branch.yaml -DNAME=.f -o branch.o
+# RUN: yaml2obj f.yaml -o f.o
+# RUN: pef-ld -o a.bin --pef a.pef --debug-file a.xcoff branch.o f.o
+# RUN: llvm-objdump -d --no-show-raw-insn a.xcoff | FileCheck %s --check-prefix=BRANCH
+# BRANCH: b 0x{{[0-9a-f]+}} <.f+0x4>
+## Not when f is in a segment: the branch goes there through a thunk, which
+## has the function's start.
+# RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections rt.ll -o rt.o
+# RUN: not pef-ld --segment-size 16 -o a.bin branch.o f.o rt.o 2>&1 | FileCheck %s --check-prefix=THUNK
+# THUNK: error: branch.o: .main+0x0: branch to an offset from a function that it does not reach directly
+# RUN: yaml2obj branch.yaml -DNAME=.SysBeep -DINSN=48000005 -o import.o
+# RUN: not pef-ld -o a.bin import.o --imports %S/Inputs/imports.json 2>&1 | FileCheck %s --check-prefix=IMPORT
+# IMPORT: error: import.o: {{.*}}: call to import SysBeep plus an offset
+
+#--- two.yaml
+--- !XCOFF
+FileHeader:
+  MagicNumber: 0x1DF
+Sections:
+  - Name:        .data
+    Address:     0x0
+    Size:        0x8
+    Flags:       [ STYP_DATA ]
+    SectionData: '0000000000000000'
+    Relocations:
+      - Address: 0x0
+        Symbol:  0x0
+        Info:    0x1F
+        Type:    0
+      - Address: [[SECOND]]
+        Symbol:  0x0
+        Info:    0x1F
+        Type:    0
+Symbols:
+  - Name:         main
+    Value:        0x0
+    Section:      .data
+    StorageClass: C_EXT
+    AuxEntries:
+      - Type:                   AUX_CSECT
+        SectionOrLength:        8
+        SymbolAlignmentAndType: 17
+        StorageMappingClass:    XMC_DS
+#--- branch.yaml
+--- !XCOFF
+FileHeader:
+  MagicNumber: 0x1DF
+Sections:
+  - Name:        .text
+    Address:     0x0
+    Size:        0x4
+    Flags:       [ STYP_TEXT ]
+    SectionData: '[[INSN=48000004]]'
+    Relocations:
+      - Address: 0x0
+        Symbol:  0x0
+        Info:    0x99
+        Type:    0x1A
+  - Name:        .data
+    Address:     0x4
+    Size:        0x4
+    Flags:       [ STYP_DATA ]
+    SectionData: '00000000'
+    Relocations:
+      - Address: 0x4
+        Symbol:  0x2
+        Info:    0x1F
+        Type:    0
+Symbols:
+  - Name:         '[[NAME]]'
+    Section:      N_UNDEF
+    StorageClass: C_EXT
+    AuxEntries:
+      - Type:                   AUX_CSECT
+        SymbolAlignmentAndType: 0
+        StorageMappingClass:    XMC_PR
+  - Name:         .main
+    Value:        0x0
+    Section:      .text
+    StorageClass: C_EXT
+    AuxEntries:
+      - Type:                   AUX_CSECT
+        SectionOrLength:        4
+        SymbolAlignmentAndType: 17
+        StorageMappingClass:    XMC_PR
+  - Name:         main
+    Value:        0x4
+    Section:      .data
+    StorageClass: C_EXT
+    AuxEntries:
+      - Type:                   AUX_CSECT
+        SectionOrLength:        4
+        SymbolAlignmentAndType: 17
+        StorageMappingClass:    XMC_DS
+#--- rt.ll
+target triple = "powerpc-apple-macos9"
+@__mac_segment_config = global [4 x i32] [i32 1397049172, i32 0, i32 0, i32 0]
+define void @__mac_segment_fault() {
+  %p = load volatile i32, ptr @__mac_segment_config
+  ret void
+}
+#--- f.yaml
+--- !XCOFF
+FileHeader:
+  MagicNumber: 0x1DF
+Sections:
+  - Name:        .text
+    Address:     0x0
+    Size:        0x8
+    Flags:       [ STYP_TEXT ]
+    SectionData: '600000004E800020'
+Symbols:
+  - Name:         .f
+    Value:        0x0
+    Section:      .text
+    StorageClass: C_EXT
+    AuxEntries:
+      - Type:                   AUX_CSECT
+        SectionOrLength:        8
+        SymbolAlignmentAndType: 17
+        StorageMappingClass:    XMC_PR
+#--- obj.yaml
+--- !XCOFF
+FileHeader:
+  MagicNumber: 0x1DF
+  EntriesInSymbolTable: [[NSYMS=4]]
+Sections:
+  - Name:        .data
+    Address:     [[DATASEC=0]]
+    Size:        0x8
+    Flags:       [ STYP_DATA ]
+    SectionData: '0000000000000000'
+    Relocations:
+      - Address: [[VADDR=4]]
+        Symbol:  0x0
+        Info:    [[INFO=0x1F]]
+        Type:    [[TYPE=0]]
+Symbols:
+  - Name:         data
+    Value:        0x0
+    Section:      .data
+    StorageClass: C_HIDEXT
+    AuxEntries:
+      - Type:                   AUX_CSECT
+        SectionOrLength:        8
+        SymbolAlignmentAndType: 17
+        StorageMappingClass:    XMC_DS
+  - Name:                 main
+    Value:                0x0
+    Section:              .data
+    StorageClass:         C_EXT
+    AuxEntries:
+      - Type:                   AUX_CSECT
+        SectionOrLength:        0
+        SymbolAlignmentAndType: 2
+        StorageMappingClass:    XMC_DS

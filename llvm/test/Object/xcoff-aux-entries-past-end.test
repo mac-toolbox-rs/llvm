@@ -1,0 +1,28 @@
+## The csect auxiliary entry is the last one of a symbol. When the symbol says
+## that it has more entries than the table holds, that is an error.
+# RUN: yaml2obj %s -o %t.o
+# RUN: not obj2yaml %t.o 2>&1 | FileCheck %s
+# CHECK: the auxiliary entries of csect symbol "main" with index 2 go past the end of the symbol table
+
+--- !XCOFF
+FileHeader:
+  MagicNumber:          0x1DF
+  EntriesInSymbolTable: 3
+Sections:
+  - Name:  .data
+    Flags: [ STYP_DATA ]
+Symbols:
+  - Name:         data
+    Section:      .data
+    StorageClass: C_HIDEXT
+    AuxEntries:
+      - Type:                   AUX_CSECT
+        SymbolAlignmentAndType: 17
+        StorageMappingClass:    XMC_DS
+  - Name:         main
+    Section:      .data
+    StorageClass: C_EXT
+    AuxEntries:
+      - Type:                   AUX_CSECT
+        SymbolAlignmentAndType: 2
+        StorageMappingClass:    XMC_DS

@@ -176,7 +176,8 @@ void ObjFile::parse() {
       if (symType == XTY_SD && !(styp & STYP_BSS) && csect->size) {
         uint64_t start = (uint64_t)value - sec.VirtualAddress;
         bool leftOut = textLeftOut && (styp & STYP_TEXT);
-        if (start + csect->size > sec.SectionSize ||
+        if (value < sec.VirtualAddress ||
+            start + csect->size > sec.SectionSize ||
             sec.FileOffsetToRawData + start + csect->size >
                 (leftOut ? textLeftOut : mb.getBufferSize())) {
           error(toString(this) + ": csect " + name + " is out of bounds");
@@ -213,6 +214,7 @@ void ObjFile::parse() {
     ref.sym = s;
     bool weak = sc == C_WEAKEXT;
     if (symType == XTY_ER) {
+      ref.weak = weak;
       if (!weak)
         s->referencedStrongly = true;
       if (s->kind == Symbol::Undefined && !s->file)
@@ -250,17 +252,27 @@ void ObjFile::parse() {
       bool oldCommon = s->csect && s->csect->symType == XTY_CM;
       bool newCommon = symType == XTY_CM;
       if (oldCommon && newCommon) {
+        // The largest one, with the strictest alignment of all.
+        uint8_t align = std::max(csect->alignLog2, s->csect->alignLog2);
         if (csect->size > s->csect->size) {
           s->csect->live = false;
           define();
         } else {
           csect->live = false;
         }
-      } else if (oldCommon && !newCommon) {
-        s->csect->live = false;
-        define();
+        s->csect->alignLog2 = align;
+      } else if (oldCommon) {
+        // A common symbol, even a weak one, is stronger than a weak
+        // definition, as in lld's ELF linker.
+        if (!weak) {
+          s->csect->live = false;
+          define();
+        }
       } else if (newCommon) {
-        csect->live = false;
+        if (s->weak)
+          define();
+        else
+          csect->live = false;
       } else if (s->weak && !weak) {
         define();
       } else if (!weak && !s->weak) {
@@ -331,7 +343,10 @@ void ObjFile::parse() {
         continue;
       }
       InputCsect *c = *(it - 1);
-      if (va >= c->oldAddr + c->size) {
+      // The whole field is in the csect. R_REF has none.
+      uint64_t end = (uint64_t)c->oldAddr + c->size;
+      uint32_t bytes = r.Type == R_REF ? 1 : ((r.Info & 0x3f) + 8) / 8;
+      if ((uint64_t)va + bytes > end) {
         error(toString(this) + ": relocation at 0x" + utohexstr(va) +
               " is outside csect " + c->name);
         continue;

@@ -53,10 +53,10 @@ struct Config {
   std::vector<std::string> exportNames; // --export
   std::string pluginHost;               // --plugin-host: an import index
   std::string fragmentName;             // the library that the program is
-  std::string name;
+  std::string name; // these three in Mac OS Roman
   std::string creator = "????";
   std::string type = "APPL";
-  std::vector<std::string> importFiles;
+  std::vector<std::string> importFiles; // the first that has a name counts
   std::vector<std::string> searchPaths;
   uint32_t sizeKB = 2048;            // the partition the program asks for
   bool sizeGiven = false;            // --size was given

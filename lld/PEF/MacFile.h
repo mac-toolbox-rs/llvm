@@ -17,10 +17,33 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 #include <cstdint>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace lld::pef {
+// The names, types and creators below are bytes of Mac OS Roman, the character
+// set of the Finder, the Resource Manager and the Code Fragment Manager.
+
+// Convert UTF-8 to Mac OS Roman. Gives nothing for text that is not UTF-8 or
+// has a character that Mac OS Roman does not have.
+// In `bad`, if given, it puts the first character without a place there, as
+// "U+0301", or "invalid UTF-8".
+std::optional<std::string> toMacRoman(llvm::StringRef utf8,
+                                      std::string *bad = nullptr);
+
+// toMacRoman for the value of an option, which an error names.
+std::string macRomanOption(llvm::StringRef option, llvm::StringRef value);
+
+// The Mac file's name: name (from --name) or, when that is empty, the output
+// file's without its extension.
+std::string macFileName(llvm::StringRef name, llvm::StringRef outputFile);
+
+// Report two outputs (an option and its path) that are the same file.
+void checkOutputPaths(
+    llvm::ArrayRef<std::pair<llvm::StringRef, llvm::StringRef>> outputs);
+
 struct Resource {
   std::string type; // four characters
   int16_t id;
@@ -41,11 +64,13 @@ std::vector<uint8_t> makeCfrg(llvm::StringRef name, uint32_t stack,
 // (preferred) and minKB KiB (minimum).
 std::vector<uint8_t> makeSize(uint32_t kb, uint32_t minKB, bool backgroundOnly);
 
+// Reports an error when a resource starts more than 16 MiB into the data, which
+// the resource map cannot say.
 std::vector<uint8_t> makeResourceFork(llvm::ArrayRef<Resource> resources);
 
 // The header of a MacBinary II file. The data fork and the resource fork come
 // after it, each filled up to a multiple of 128 bytes. The dates are the time
-// now, or SOURCE_DATE_EPOCH.
+// now, or SOURCE_DATE_EPOCH, which is an error when it is not a number.
 std::vector<uint8_t> makeMacBinaryHeader(llvm::StringRef name,
                                          llvm::StringRef type,
                                          llvm::StringRef creator,

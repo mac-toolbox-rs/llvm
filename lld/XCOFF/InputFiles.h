@@ -79,7 +79,8 @@ struct SymRef {
   uint32_t value = 0;          // n_value in the input object
   bool absolute = false;       // N_ABS local symbol
   bool valid = false;
-  int dwarf = -1; // for a C_DWARF symbol: its index in debugSections
+  bool weak = false; // a weak reference to an external symbol
+  int dwarf = -1;    // for a C_DWARF symbol: its index in debugSections
 };
 
 class ObjFile {
