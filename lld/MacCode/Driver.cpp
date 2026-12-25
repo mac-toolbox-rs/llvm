@@ -162,7 +162,7 @@ struct Section {
   bool live = false;
   bool removed = false; // a duplicate COMDAT group, or nothing reaches it
   int segment = -1;     // its segment (addr is then an offset in it)
-  int constants = -1;   // the segment whose constants it is one of (the same)
+  int page = -1;        // its page of constants (the same)
   uint32_t index = 0;   // in its object
 };
 
@@ -511,17 +511,29 @@ private:
     std::vector<uint32_t> entries; // offsets of the functions with an entry
     uint32_t firstEntry = 0;
     std::vector<std::pair<uint32_t, uint32_t>> patches; // image, code
-    std::vector<uint32_t> self, outer, near;            // relocations
-    // The constants that only this segment uses, with relocations of theirs.
-    std::vector<uint8_t> constants;
-    std::vector<uint32_t> constantsSelf, constantsOuter;
+    std::vector<uint32_t> self, outer;                  // relocations
+    std::map<uint32_t, std::vector<uint32_t>> near;     // the same, by page
   };
-  static constexpr uint32_t segmentRecord = 40; // segment68.c's struct
+  // Constants that are loaded with the first segment that uses them.
+  struct Page {
+    std::vector<uint8_t> data;
+    std::vector<uint32_t> self, outer;
+    std::map<uint32_t, std::vector<uint32_t>> near;
+  };
+  std::vector<Page> pages;
+  static constexpr uint32_t segmentRecord = 28; // segment68.c's struct segment
+  static constexpr uint32_t pageRecord = 20;    // segment68.c's struct page
+  uint32_t pageTable = 0;
   static constexpr uint32_t segmentHeader = 28; // segment68.c's struct header
   // The jump tables of switch statements that are part of their function.
   DenseMap<Section *, std::vector<Section *>> attached;
   void attachTables(const DenseSet<Section *> &movable);
-  DenseMap<Section *, int> ownConstants(function_ref<int(Section *)> of);
+  // Who uses a constant: owners, by number, or what stays in the image.
+  struct Users {
+    std::vector<int> by;
+    bool resident = false;
+  };
+  DenseMap<Section *, Users> usersOf(function_ref<int(Section *)> of);
   void placeConstants();
   bool ownsConstants(Section *s);
   std::vector<Segment> segments;
@@ -992,25 +1004,36 @@ void LinkerDriver::attachTables(const DenseSet<Section *> &movable) {
     }
 }
 
-// Find the constants that only one owner uses, directly or through other
-// constants. The function gives the owner of a code section or of a jump table
-// in it, or -1 for what stays in the image.
-DenseMap<Section *, int>
-LinkerDriver::ownConstants(function_ref<int(Section *)> of) {
-  constexpr int none = -2, resident = -1;
-  DenseMap<Section *, int> owner;
+// Find who uses each constant that can be loaded, directly or through other
+// constants. The function gives the number of a code section or of a jump
+// table in it, or -1 for what stays in the image.
+DenseMap<Section *, LinkerDriver::Users>
+LinkerDriver::usersOf(function_ref<int(Section *)> of) {
+  constexpr size_t many = 24; // with more users it stays in the image
+  DenseMap<Section *, Users> users;
   for (Obj *o : ctx.objs)
     for (Section *s : o->sections)
       if (of(s) < 0 && ownsConstants(s))
-        owner[s] = none;
+        users[s];
   SmallVector<Section *, 0> todo;
-  auto use = [&](Section *from, int by) {
+  auto use = [&](Section *from, const Users &u) {
     for (const Reloc &r : from->relocs) {
       auto [t, off] = pointee(*from->obj, r);
-      auto it = t ? owner.find(t) : owner.end();
-      if (it == owner.end() || it->second == by || it->second == resident)
+      auto it = t ? users.find(t) : users.end();
+      if (it == users.end() || t == from || it->second.resident)
         continue;
-      it->second = it->second == none ? by : resident;
+      Users &v = it->second;
+      size_t before = v.by.size();
+      if (!u.resident)
+        for (int n : u.by)
+          if (auto at = llvm::lower_bound(v.by, n); at == v.by.end() || *at != n)
+            v.by.insert(at, n);
+      if (u.resident || v.by.size() > many) {
+        v.resident = true;
+        v.by.clear();
+      } else if (v.by.size() == before) {
+        continue;
+      }
       todo.push_back(t);
     }
   };
@@ -1018,43 +1041,62 @@ LinkerDriver::ownConstants(function_ref<int(Section *)> of) {
     for (Section *s : o->sections) {
       if (s->removed)
         continue;
-      auto it = owner.find(s);
-      if (it == owner.end()) {
-        use(s, of(s));
+      auto it = users.find(s);
+      if (it == users.end()) {
+        int n = of(s);
+        use(s, n < 0 ? Users{{}, true} : Users{{n}, false});
         continue;
       }
       // An address inside a function that is not a jump table of its own.
       for (const Reloc &r : s->relocs)
         if (auto [t, off] = pointee(*o, r);
             t && t->kind == Kind::Text && of(t) >= 0 && !isFunction(t, off)) {
-          it->second = resident;
+          it->second = {{}, true};
           todo.push_back(s);
           break;
         }
     }
   while (!todo.empty()) {
     Section *s = todo.pop_back_val();
-    use(s, owner[s]);
+    Users u = users[s];
+    use(s, u);
   }
-  return owner;
+  return users;
 }
 
-// Give each segment the constants that nothing else uses. They are loaded
-// with it the first time, and stay: a pointer to them may be anywhere.
+// Put the constants that only segments use into pages: one for each segment,
+// for what it alone uses, and small ones for what several share. A page is
+// loaded with the first segment that needs it, and stays: a pointer to a
+// constant may be anywhere.
 void LinkerDriver::placeConstants() {
-  DenseMap<Section *, int> owner =
-      ownConstants([](Section *s) { return s->segment; });
+  constexpr uint32_t least = 512, most = 2048;
+  DenseMap<Section *, Users> users =
+      usersOf([](Section *s) { return s->segment; });
+  std::vector<std::pair<Section *, const Users *>> list;
   for (Obj *o : ctx.objs)
-    for (Section *s : o->sections) {
-      auto it = owner.find(s);
-      if (it == owner.end() || it->second < 0)
-        continue;
-      std::vector<uint8_t> &c = segments[it->second].constants;
-      s->constants = it->second;
-      s->addr = alignUp(c.size(), std::max<uint32_t>(s->align, 1));
-      c.resize(s->addr);
-      c.insert(c.end(), s->data.begin(), s->data.end());
-    }
+    for (Section *s : o->sections)
+      if (auto it = users.find(s); it != users.end() && !it->second.by.empty())
+        list.push_back({s, &it->second});
+  llvm::stable_sort(list, [](const auto &a, const auto &b) {
+    if ((a.second->by.size() == 1) != (b.second->by.size() == 1))
+      return a.second->by.size() == 1;
+    return a.second->by < b.second->by;
+  });
+  const std::vector<int> *last = nullptr;
+  for (auto [s, u] : list) {
+    bool same = last && *last == u->by, alone = u->by.size() == 1;
+    size_t size = pages.empty() ? 0 : pages.back().data.size();
+    if (!same && (alone || !last || last->size() == 1 || size >= least))
+      pages.emplace_back();
+    else if (!alone && size && size + s->size > most)
+      pages.emplace_back();
+    last = &u->by;
+    std::vector<uint8_t> &c = pages.back().data;
+    s->page = pages.size() - 1;
+    s->addr = alignUp(c.size(), std::max<uint32_t>(s->align, 1));
+    c.resize(s->addr);
+    c.insert(c.end(), s->data.begin(), s->data.end());
+  }
 }
 
 // How a reference into a segment is made.
@@ -1157,6 +1199,27 @@ bool LinkerDriver::makeSegments() {
         todo.push_back(pointee(*s->obj, r).first);
   }
 
+  // A table that the program itself has of addresses inside a function (labels
+  // as values): the program can keep such an address for the next call, by
+  // when the segment may be somewhere else. The compiler's own tables, of
+  // switch statements, have no symbol.
+  for (Obj *o : ctx.objs) {
+    DenseSet<uint32_t> named;
+    for (const Sym &sym : o->symbols)
+      if (sym.type == STT_OBJECT)
+        named.insert(sym.shndx);
+    for (Section *s : o->sections) {
+      if (s->removed || s->kind == Kind::Text || !named.count(s->index))
+        continue;
+      for (const Reloc &r : s->relocs)
+        if (auto [t, off] = pointee(*o, r); t && t->kind == Kind::Text &&
+                                            !o->library && !isFunction(t, off))
+          if (keep.insert(t).second && c.verbose)
+            message(t->name + " stays in memory: " + s->name +
+                    " has addresses inside it");
+    }
+  }
+
   std::vector<Section *> order;
   DenseSet<Section *> taken;
   auto add = [&](Section *s) {
@@ -1205,12 +1268,12 @@ bool LinkerDriver::makeSegments() {
       number[t] = i;
   }
   std::vector<uint32_t> constants(order.size());
-  for (auto [s, i] : ownConstants([&](Section *s) {
+  for (auto &[s, u] : usersOf([&](Section *s) {
          auto it = number.find(s);
          return it == number.end() ? -1 : it->second;
        }))
-    if (i >= 0)
-      constants[i] += s->size;
+    if (u.by.size() == 1)
+      constants[u.by[0]] += s->size;
   auto heavy = [&](Section *s) { return constants[number[s]] >= 4096; };
   std::stable_partition(order.begin() + ordered, order.end(),
                         [&](Section *s) { return !heavy(s); });
@@ -1313,7 +1376,7 @@ bool LinkerDriver::layout() {
   auto each = [&](function_ref<void(Section *)> fn) {
     for (Obj *o : ctx.objs)
       for (Section *s : o->sections)
-        if (!s->removed && s->segment < 0 && s->constants < 0)
+        if (!s->removed && s->segment < 0 && s->page < 0)
           fn(s);
   };
 
@@ -1358,6 +1421,8 @@ bool LinkerDriver::layout() {
       pos += 8 * entries.size();
       segmentTable = pos;
       pos += segmentRecord * segments.size();
+      pageTable = pos;
+      pos += pageRecord * pages.size();
     }
   }
 
@@ -1434,11 +1499,10 @@ bool LinkerDriver::segmentReloc(const Obj &o, Section *s, const Reloc &r,
           what);
     return false;
   };
-  bool inSegment = s->segment >= 0 || s->constants >= 0;
+  bool inSegment = s->segment >= 0 || s->page >= 0;
   std::vector<uint8_t> &out = s->segment >= 0 ? segments[s->segment].code
-                              : s->constants >= 0
-                                  ? segments[s->constants].constants
-                                  : image;
+                              : s->page >= 0  ? pages[s->page].data
+                                              : image;
   uint32_t at = s->addr + r.off;
   if (r.off + 4 > s->size && r.type == R_68K_32)
     return bad("relocation outside the section's contents");
@@ -1459,12 +1523,16 @@ bool LinkerDriver::segmentReloc(const Obj &o, Section *s, const Reloc &r,
   }
   if (at & 1 && inSegment)
     return bad("a pointer at an odd address in a segment");
-  if (t && t->constants >= 0) {
-    if (s->segment != t->constants && s->constants != t->constants)
-      return bad("reference to the constants of another segment");
+  if (t && t->page >= 0) {
+    if (!inSegment)
+      return bad("reference to constants that are not in the image");
     write32be(&out[at], t->addr + off);
-    Segment &g = segments[t->constants];
-    (s->segment >= 0 ? g.near : g.constantsSelf).push_back(at);
+    if (s->page == t->page)
+      pages[s->page].self.push_back(at);
+    else if (s->page >= 0)
+      pages[s->page].near[t->page].push_back(at);
+    else
+      segments[s->segment].near[t->page].push_back(at);
     return true;
   }
   if (t && t->segment >= 0) {
@@ -1502,8 +1570,8 @@ bool LinkerDriver::segmentReloc(const Obj &o, Section *s, const Reloc &r,
   }
   if (s->segment >= 0)
     segments[s->segment].outer.push_back(at);
-  else if (s->constants >= 0)
-    segments[s->constants].constantsOuter.push_back(at);
+  else if (s->page >= 0)
+    pages[s->page].outer.push_back(at);
   else
     fixups.push_back(at);
   return true;
@@ -1514,18 +1582,20 @@ bool LinkerDriver::segmentReloc(const Obj &o, Section *s, const Reloc &r,
 //
 //   4 bytes  'SEG8'
 //   6 longs  the size of the code; the number of entries and of patches; the
-//            bytes of the three lists of relocations
+//            bytes of the first two lists of relocations; the number of pages
+//            of constants that it refers to
 //   code     (a multiple of 4 bytes)
 //   entries  a long each: the function's offset in the code
 //   patches  two longs each: an offset in the image, and one in the code
-//   lists    the pointers to add the segment's address to, then those to add
-//            the image's address to, then those to add the address of the
-//            segment's constants to: a byte with the distance from the last
-//            one in words, or 255 and the distance in three bytes
+//   pages    two shorts each: the page's number, and the bytes of its list
+//   lists    the pointers to add the segment's address to, those to add the
+//            image's address to, and those for each of the pages: a byte with
+//            the distance from the last one in words, or 255 and the distance
+//            in three bytes
 //
-// After it come its constants, if it has any: 'CON8', the bytes of the two
-// lists, the constants (a multiple of 4 bytes) and the lists, first the
-// pointers into the constants themselves, then those into the image.
+// After the segments come the pages of constants: 'CON8', the bytes of the
+// first two lists, the constants (a multiple of 4 bytes), and the pages and
+// the lists as above.
 bool LinkerDriver::finishSegments() {
   Value *config = ctx.value(segmentConfig), *fault = ctx.value(segmentFault);
   if (!config || read32be(&image[config->value]) != 0x53454738) {
@@ -1552,16 +1622,33 @@ bool LinkerDriver::finishSegments() {
     }
     return out;
   };
+  auto put = [&](uint32_t v) {
+    dataFork.resize(dataFork.size() + 4);
+    write32be(&dataFork[dataFork.size() - 4], v);
+  };
+  auto append = [&](const std::vector<uint8_t> &v) {
+    dataFork.insert(dataFork.end(), v.begin(), v.end());
+  };
+  // The pages that a segment or a page refers to, and all the lists.
+  auto putLists = [&](std::vector<uint32_t> &self, std::vector<uint32_t> &outer,
+                      std::map<uint32_t, std::vector<uint32_t>> &near) {
+    std::vector<uint8_t> lists;
+    for (auto &[page, at] : near) {
+      std::vector<uint8_t> l = list(at);
+      if (page > 0xffff || l.size() > 0xffff)
+        error("too many constants for --segment-size");
+      put(page << 16 | l.size());
+      lists.insert(lists.end(), l.begin(), l.end());
+    }
+    append(list(self));
+    append(list(outer));
+    append(lists);
+  };
   uint32_t largest = 0, constantBytes = 0;
   for (size_t i = 0; i < segments.size(); ++i) {
     Segment &g = segments[i];
     g.code.resize(alignUp(g.code.size(), 4));
-    std::vector<uint8_t> self = list(g.self), outer = list(g.outer),
-                         near = list(g.near);
-    auto put = [&](uint32_t v) {
-      dataFork.resize(dataFork.size() + 4);
-      write32be(&dataFork[dataFork.size() - 4], v);
-    };
+    std::vector<uint8_t> self = list(g.self), outer = list(g.outer);
     uint32_t start = dataFork.size();
     put(0x53454738); // 'SEG8'
     put(g.code.size());
@@ -1569,7 +1656,7 @@ bool LinkerDriver::finishSegments() {
     put(g.patches.size());
     put(self.size());
     put(outer.size());
-    put(near.size());
+    put(g.near.size());
     dataFork.insert(dataFork.end(), g.code.begin(), g.code.end());
     for (uint32_t off : g.entries)
       put(off);
@@ -1577,9 +1664,7 @@ bool LinkerDriver::finishSegments() {
       put(at);
       put(off);
     }
-    dataFork.insert(dataFork.end(), self.begin(), self.end());
-    dataFork.insert(dataFork.end(), outer.begin(), outer.end());
-    dataFork.insert(dataFork.end(), near.begin(), near.end());
+    putLists(g.self, g.outer, g.near);
     uint32_t size = dataFork.size() - start;
     dataFork.resize(alignUp(dataFork.size(), 4));
     uint32_t kept =
@@ -1594,23 +1679,7 @@ bool LinkerDriver::finishSegments() {
     write32be(&image[rec + 4], size);
     write32be(&image[rec + 8], kept);
     pointer(rec + 12, jumpTable + 8 * g.firstEntry);
-    if (!g.constants.empty()) {
-      g.constants.resize(alignUp(g.constants.size(), 4));
-      self = list(g.constantsSelf);
-      outer = list(g.constantsOuter);
-      write32be(&image[rec + 24], dataFork.size());
-      write32be(&image[rec + 28],
-                12 + g.constants.size() + self.size() + outer.size());
-      write32be(&image[rec + 32], g.constants.size());
-      put(0x434f4e38); // 'CON8'
-      put(self.size());
-      put(outer.size());
-      dataFork.insert(dataFork.end(), g.constants.begin(), g.constants.end());
-      dataFork.insert(dataFork.end(), self.begin(), self.end());
-      dataFork.insert(dataFork.end(), outer.begin(), outer.end());
-      dataFork.resize(alignUp(dataFork.size(), 4));
-      constantBytes += g.constants.size();
-    }
+    write32be(&image[rec + 24], g.near.size());
     for (size_t k = 0; k < g.entries.size(); ++k) {
       uint32_t e = jumpTable + 8 * (g.firstEntry + k);
       write16be(&image[e], 0x4eb9);
@@ -1618,15 +1687,33 @@ bool LinkerDriver::finishSegments() {
       write16be(&image[e + 6], i);
     }
   }
+  for (auto [i, p] : llvm::enumerate(pages)) {
+    uint32_t rec = pageTable + pageRecord * i, start = dataFork.size();
+    p.data.resize(alignUp(p.data.size(), 4));
+    constantBytes += p.data.size();
+    put(0x434f4e38); // 'CON8'
+    put(list(p.self).size());
+    put(list(p.outer).size());
+    append(p.data);
+    putLists(p.self, p.outer, p.near);
+    write32be(&image[rec], start);
+    write32be(&image[rec + 4], dataFork.size() - start);
+    write32be(&image[rec + 8], p.data.size());
+    write32be(&image[rec + 12], p.near.size());
+    dataFork.resize(alignUp(dataFork.size(), 4));
+  }
   uint32_t at = config->value;
   write32be(&image[at + 4], segments.size());
   pointer(at + 8, segmentTable);
   write32be(&image[at + 12], largest + segmentHeader);
   write32be(&image[at + 16], ctx.arg.segmentCacheKB * 1024);
+  write32be(&image[at + 20], pages.size());
+  pointer(at + 24, pageTable);
   if (ctx.arg.verbose)
     message(Twine(segments.size()) + " segments, " + Twine(dataFork.size()) +
             " bytes; " + Twine(entries.size()) + " entries; " +
-            Twine(constantBytes) + " bytes of constants");
+            Twine(constantBytes) + " bytes of constants in " +
+            Twine(pages.size()) + " pages");
   return true;
 }
 
@@ -1640,8 +1727,8 @@ bool LinkerDriver::applyRelocs() {
           continue;
         if (!segments.empty()) {
           auto [t, off] = pointee(*o, r);
-          if (s->segment >= 0 || s->constants >= 0 ||
-              (t && (t->segment >= 0 || t->constants >= 0))) {
+          if (s->segment >= 0 || s->page >= 0 ||
+              (t && (t->segment >= 0 || t->page >= 0))) {
             if (!segmentReloc(*o, s, r, t, off))
               return false;
             continue;
