@@ -1,0 +1,146 @@
+# main runs in a preemptive task (flag 2 of the C library's stack
+# configuration) unless the program's own code calls the Toolbox.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llc -filetype=obj -function-sections plain.ll -o plain.o
+# RUN: llc -filetype=obj -function-sections lib.ll -o lib.o
+# RUN: llc -filetype=obj -function-sections beep.ll -o beep.o
+# RUN: llvm-ar rc libmacos.a lib.o
+# RUN: llvm-ar rc libother.a lib.o
+
+## Nothing reachable calls the Toolbox: unused() does, and is dropped.
+# RUN: pef-ld -o a.bin --pef a.pef plain.o --imports %S/Inputs/imports.json --verbose | FileCheck %s --check-prefix=NONE
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
+# NONE-NOT: calls the Toolbox
+
+## The C library's own calls do not count; those of another library do.
+# RUN: pef-ld -o a.bin --pef a.pef beep.o --imports %S/Inputs/imports.json libmacos.a --verbose | FileCheck %s --check-prefix=NONE
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
+# RUN: pef-ld -o a.bin --pef a.pef beep.o --imports %S/Inputs/imports.json libother.a --verbose | FileCheck %s --check-prefix=CALLS
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=MAIN
+# CALLS: calls the Toolbox: {{.*}}lib.o{{.*}} uses {{.*}}SysBeep of InterfaceLib
+
+## Nobody knows what a library calls that is loaded later.
+# RUN: llc -filetype=obj -function-sections load.ll -o load.o
+# RUN: llc -filetype=obj -function-sections dl.ll -o dl.o
+# RUN: llvm-ar rc libc.a dl.o
+# RUN: pef-ld -o a.bin --pef a.pef load.o --imports %S/Inputs/imports.json libc.a --verbose | FileCheck %s --check-prefix=LOADS
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=MAIN
+# LOADS: may call the Toolbox: {{.*}}load.o{{.*}} uses dlopen
+
+## The main thread runs signal handlers, and cannot jump into the task.
+# RUN: llc -filetype=obj -function-sections jump.ll -o jump.o
+# RUN: llc -filetype=obj -function-sections handle.ll -o handle.o
+# RUN: llc -filetype=obj -function-sections nojump.ll -o nojump.o
+# RUN: llc -filetype=obj -function-sections sig.ll -o sig.o
+# RUN: rm libc.a && llvm-ar rc libc.a sig.o
+# RUN: pef-ld -o a.bin --pef a.pef jump.o handle.o --imports %S/Inputs/imports.json libc.a --verbose | FileCheck %s --check-prefix=JUMPS
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=MAIN
+# RUN: pef-ld -o a.bin --pef a.pef jump.o handle.o --imports %S/Inputs/imports.json libc.a --main-task
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
+# JUMPS: may jump out of a signal handler: the program uses longjmp and signal
+
+## One of the two alone is no reason.
+# RUN: pef-ld -o a.bin --pef a.pef nojump.o handle.o --imports %S/Inputs/imports.json libc.a --verbose | FileCheck %s --check-prefix=NOJUMP
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
+# NOJUMP-NOT: may jump
+
+## The options decide, and the last one counts.
+# RUN: pef-ld -o a.bin --pef a.pef beep.o --imports %S/Inputs/imports.json libother.a --no-main-task --main-task
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
+# RUN: pef-ld -o a.bin --pef a.pef plain.o --imports %S/Inputs/imports.json --no-main-task
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=MAIN
+
+## Painting is for the main thread's stack.
+# RUN: pef-ld -o a.bin --pef a.pef plain.o --imports %S/Inputs/imports.json --stack-paint
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=PAINT
+
+# TASK:  53 54 41 4b 00 00 00 00 00 00 00 02
+# MAIN:  53 54 41 4b 00 00 00 00 00 00 00 00
+# PAINT: 53 54 41 4b 00 00 00 00 00 00 00 01
+
+#--- plain.ll
+target triple = "powerpc-apple-macos9"
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+declare void @SysBeep(i16 signext)
+define void @unused() {
+  call void @SysBeep(i16 1)
+  ret void
+}
+define i32 @main() {
+  %p = load volatile i32, ptr @__mac_stack_config
+  ret i32 %p
+}
+
+#--- lib.ll
+target triple = "powerpc-apple-macos9"
+declare void @SysBeep(i16 signext)
+define void @beep() {
+  call void @SysBeep(i16 1)
+  ret void
+}
+
+#--- beep.ll
+target triple = "powerpc-apple-macos9"
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+declare void @beep()
+define i32 @main() {
+  call void @beep()
+  %p = load volatile i32, ptr @__mac_stack_config
+  ret i32 %p
+}
+
+#--- load.ll
+target triple = "powerpc-apple-macos9"
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+declare ptr @dlopen(ptr, i32)
+define i32 @main() {
+  %l = call ptr @dlopen(ptr null, i32 0)
+  %p = load volatile i32, ptr @__mac_stack_config
+  ret i32 %p
+}
+
+#--- dl.ll
+target triple = "powerpc-apple-macos9"
+define ptr @dlopen(ptr %name, i32 %mode) {
+  ret ptr null
+}
+
+#--- jump.ll
+target triple = "powerpc-apple-macos9"
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+declare void @handle()
+declare void @longjmp(ptr, i32)
+define i32 @main() {
+  call void @handle()
+  call void @longjmp(ptr null, i32 1)
+  %p = load volatile i32, ptr @__mac_stack_config
+  ret i32 %p
+}
+
+#--- nojump.ll
+target triple = "powerpc-apple-macos9"
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+declare void @handle()
+define i32 @main() {
+  call void @handle()
+  %p = load volatile i32, ptr @__mac_stack_config
+  ret i32 %p
+}
+
+#--- handle.ll
+target triple = "powerpc-apple-macos9"
+declare ptr @signal(i32, ptr)
+define void @handle() {
+  %h = call ptr @signal(i32 2, ptr null)
+  ret void
+}
+
+#--- sig.ll
+target triple = "powerpc-apple-macos9"
+define ptr @signal(i32 %s, ptr %h) {
+  ret ptr null
+}
+define void @longjmp(ptr %b, i32 %v) {
+  ret void
+}

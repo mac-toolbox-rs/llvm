@@ -64,6 +64,7 @@ struct Config {
   MemoryOptions memory;              // the C library's memory plan
   uint32_t stack = 0;                // the main thread's stack, 0: the default
   bool stackPaint = false;
+  std::optional<bool> mainTask; // --main-task, --no-main-task; else markLive
   uint32_t segmentSize = 0;               // --segment-size in bytes, 0: none
   std::vector<std::string> residentGlobs; // --resident
   std::string segmentOrder;               // --segment-order: a file

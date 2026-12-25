@@ -1460,8 +1460,9 @@ void Writer::makePEF(Pieces &pef) {
   pef.add(std::move(loader));
 }
 
-// Write --stack and --stack-paint into the C library's __mac_stack_config
-// (magic 'STAK', size, flags), from which its start-up makes the stack.
+// Write --stack, --stack-paint and whether main runs in a preemptive task
+// into the C library's __mac_stack_config (magic 'STAK', size, flags), from
+// which its start-up makes the stack and runs main.
 void Writer::setStack() {
   constexpr uint32_t magic = 0x5354414b;
   Symbol *s = xcoff::symtabFind("__mac_stack_config");
@@ -1477,7 +1478,8 @@ void Writer::setStack() {
     return;
   }
   write32be(&dataImg[at + 4], ctx.arg.stack);
-  write32be(&dataImg[at + 8], ctx.arg.stackPaint ? 1 : 0);
+  write32be(&dataImg[at + 8], (ctx.arg.stackPaint ? 1 : 0) |
+                                  (*ctx.arg.mainTask ? 2 : 0));
 }
 
 // The bytes that a defined symbol's object takes: to the end of its csect
