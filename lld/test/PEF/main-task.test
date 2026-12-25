@@ -20,6 +20,14 @@
 # RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=MAIN
 # CALLS: calls the Toolbox: {{.*}}lib.o{{.*}} uses {{.*}}SysBeep of InterfaceLib
 
+## Nobody knows what a library calls that is loaded later.
+# RUN: llc -filetype=obj -function-sections load.ll -o load.o
+# RUN: llc -filetype=obj -function-sections dl.ll -o dl.o
+# RUN: llvm-ar rc libc.a dl.o
+# RUN: pef-ld -o a.bin --pef a.pef load.o --imports %S/Inputs/imports.json libc.a --verbose | FileCheck %s --check-prefix=LOADS
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=MAIN
+# LOADS: may call the Toolbox: {{.*}}load.o{{.*}} uses dlopen
+
 ## The options decide, and the last one counts.
 # RUN: pef-ld -o a.bin --pef a.pef beep.o --imports %S/Inputs/imports.json libother.a --no-main-task --main-task
 # RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
@@ -63,4 +71,20 @@ define i32 @main() {
   call void @beep()
   %p = load volatile i32, ptr @__mac_stack_config
   ret i32 %p
+}
+
+#--- load.ll
+target triple = "powerpc-apple-macos9"
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+declare ptr @dlopen(ptr, i32)
+define i32 @main() {
+  %l = call ptr @dlopen(ptr null, i32 0)
+  %p = load volatile i32, ptr @__mac_stack_config
+  ret i32 %p
+}
+
+#--- dl.ll
+target triple = "powerpc-apple-macos9"
+define ptr @dlopen(ptr %name, i32 %mode) {
+  ret ptr null
 }

@@ -1001,6 +1001,7 @@ static bool isLibrary(const ObjFile *f) {
 //
 // It also sees whether the program's own code calls the Toolbox, which only
 // the main thread may do. Without such a call main runs in a preemptive task.
+// What a program loads with dlopen cannot be seen here, so that counts too.
 void LinkerDriver::markLive() {
   std::vector<InputCsect *> work;
   // Without --gc-sections every csect stays, also the copies of a common
@@ -1048,9 +1049,17 @@ void LinkerDriver::markLive() {
       const SymRef &ref = c->file->syms[r.symIdx];
       if (!ref.sym)
         mark(ref.csect);
-      else if (ref.sym->kind == Symbol::Defined)
+      else if (ref.sym->kind == Symbol::Defined) {
         mark(ref.sym->csect);
-      else if (ref.sym->kind == Symbol::Imported && !isLibrary(c->file)) {
+        StringRef name = ref.sym->name;
+        name.consume_front("."); // the code, and without it the descriptor
+        if (name == "dlopen" && !isLibrary(c->file)) {
+          toolbox = true;
+          if (ctx.arg.verbose && told.insert(ref.sym).second)
+            message("may call the Toolbox: " + toString(c->file) +
+                    " uses dlopen");
+        }
+      } else if (ref.sym->kind == Symbol::Imported && !isLibrary(c->file)) {
         // Of the system's libraries only these are for any thread.
         StringRef lib = ctx.imports.lookup(ref.sym).sym->lib;
         if (lib == "MathLib" || lib == "MPLibrary")
