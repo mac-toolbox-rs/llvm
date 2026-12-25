@@ -16,6 +16,12 @@ defm imports : Eq<"imports", "<file>",
     "An import index: a JSON file with what the shared libraries export "
     "(default: imports.json in a -L directory); the first with a name counts">;
 defm pef : Eq<"pef", "<file>", "Write the bare PEF container here">;
+def main_task : F<"main-task">,
+    HelpText<"Run main in a preemptive task (default: when the program's own "
+             "code does not call the Toolbox)">;
+def no_main_task : F<"no-main-task">,
+    HelpText<"Run main on the main thread, beside the other programs only "
+             "when it waits">;
 def carbon : F<"carbon">, HelpText<"Import from CarbonLib before others">;
 def shared : F<"shared">, HelpText<"Write a library or a plug-in">;
 defm export : Eq<"export", "<symbol>", "Export this symbol">;

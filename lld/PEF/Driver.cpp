@@ -231,6 +231,8 @@ bool LinkerDriver::parseArgs(ArrayRef<const char *> argsArr) {
   if (llvm::is_contained(c.importFiles, ""))
     error("--imports: the file has no name");
   c.shared = args.hasArg(OPT_shared);
+  if (const opt::Arg *a = args.getLastArg(OPT_main_task, OPT_no_main_task))
+    c.mainTask = a->getOption().matches(OPT_main_task);
   c.pluginHost = args.getLastArgValue(OPT_plugin_host);
   c.exportNames = args.getAllArgValues(OPT_export);
   entryGiven = args.hasArg(OPT_e);
@@ -983,9 +985,22 @@ void LinkerDriver::makeTables() {
   }
 }
 
+// The archives of the C and C++ libraries. Their Toolbox calls work from any
+// thread: they let the main thread make them.
+static bool isLibrary(const ObjFile *f) {
+  StringRef name = sys::path::filename(f->archiveName);
+  return llvm::is_contained({"libc.a", "libmacos.a", "libmacconsole.a",
+                             "libmacrt.a", "libmactask.a", "libunwind.a",
+                             "libc++.a", "libc++abi.a"},
+                            name);
+}
+
 // Mark the csects that the program reaches. A reference by name goes to the
 // chosen definition, so of the copies of a weak csect (an inline function,
 // a template, type information) only that one stays.
+//
+// It also sees whether the program's own code calls the Toolbox, which only
+// the main thread may do. Without such a call main runs in a preemptive task.
 void LinkerDriver::markLive() {
   std::vector<InputCsect *> work;
   // Without --gc-sections every csect stays, also the copies of a common
@@ -1024,6 +1039,8 @@ void LinkerDriver::markLive() {
     for (StringRef name : {segmentFaultName, segmentConfigName})
       mark(symtabFind(name)->csect);
 
+  bool toolbox = false; // the program's own code calls the Toolbox
+  DenseSet<Symbol *> told;
   while (!work.empty()) {
     InputCsect *c = work.back();
     work.pop_back();
@@ -1033,8 +1050,20 @@ void LinkerDriver::markLive() {
         mark(ref.csect);
       else if (ref.sym->kind == Symbol::Defined)
         mark(ref.sym->csect);
+      else if (ref.sym->kind == Symbol::Imported && !isLibrary(c->file)) {
+        // Of the system's libraries only these are for any thread.
+        StringRef lib = ctx.imports.lookup(ref.sym).sym->lib;
+        if (lib == "MathLib" || lib == "MPLibrary")
+          continue;
+        toolbox = true;
+        if (ctx.arg.verbose && told.insert(ref.sym).second)
+          message("calls the Toolbox: " + toString(c->file) + " uses " +
+                  ref.sym->name + " of " + lib);
+      }
     }
   }
+  if (!ctx.arg.mainTask)
+    ctx.arg.mainTask = !toolbox && !ctx.arg.stackPaint; // paints that stack
 }
 
 void LinkerDriver::linkerMain(ArrayRef<const char *> args) {

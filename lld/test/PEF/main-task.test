@@ -1,0 +1,66 @@
+# main runs in a preemptive task (flag 2 of the C library's stack
+# configuration) unless the program's own code calls the Toolbox.
+
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llc -filetype=obj -function-sections plain.ll -o plain.o
+# RUN: llc -filetype=obj -function-sections lib.ll -o lib.o
+# RUN: llc -filetype=obj -function-sections beep.ll -o beep.o
+# RUN: llvm-ar rc libmacos.a lib.o
+# RUN: llvm-ar rc libother.a lib.o
+
+## Nothing reachable calls the Toolbox: unused() does, and is dropped.
+# RUN: pef-ld -o a.bin --pef a.pef plain.o --imports %S/Inputs/imports.json --verbose | FileCheck %s --check-prefix=NONE
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
+# NONE-NOT: calls the Toolbox
+
+## The C library's own calls do not count; those of another library do.
+# RUN: pef-ld -o a.bin --pef a.pef beep.o --imports %S/Inputs/imports.json libmacos.a --verbose | FileCheck %s --check-prefix=NONE
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
+# RUN: pef-ld -o a.bin --pef a.pef beep.o --imports %S/Inputs/imports.json libother.a --verbose | FileCheck %s --check-prefix=CALLS
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=MAIN
+# CALLS: calls the Toolbox: {{.*}}lib.o{{.*}} uses {{.*}}SysBeep of InterfaceLib
+
+## The options decide, and the last one counts.
+# RUN: pef-ld -o a.bin --pef a.pef beep.o --imports %S/Inputs/imports.json libother.a --no-main-task --main-task
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
+# RUN: pef-ld -o a.bin --pef a.pef plain.o --imports %S/Inputs/imports.json --no-main-task
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=MAIN
+
+## Painting is for the main thread's stack.
+# RUN: pef-ld -o a.bin --pef a.pef plain.o --imports %S/Inputs/imports.json --stack-paint
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=PAINT
+
+# TASK:  53 54 41 4b 00 00 00 00 00 00 00 02
+# MAIN:  53 54 41 4b 00 00 00 00 00 00 00 00
+# PAINT: 53 54 41 4b 00 00 00 00 00 00 00 01
+
+#--- plain.ll
+target triple = "powerpc-apple-macos9"
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+declare void @SysBeep(i16 signext)
+define void @unused() {
+  call void @SysBeep(i16 1)
+  ret void
+}
+define i32 @main() {
+  %p = load volatile i32, ptr @__mac_stack_config
+  ret i32 %p
+}
+
+#--- lib.ll
+target triple = "powerpc-apple-macos9"
+declare void @SysBeep(i16 signext)
+define void @beep() {
+  call void @SysBeep(i16 1)
+  ret void
+}
+
+#--- beep.ll
+target triple = "powerpc-apple-macos9"
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+declare void @beep()
+define i32 @main() {
+  call void @beep()
+  %p = load volatile i32, ptr @__mac_stack_config
+  ret i32 %p
+}
