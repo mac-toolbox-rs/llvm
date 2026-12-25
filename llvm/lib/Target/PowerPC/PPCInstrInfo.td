@@ -3019,6 +3019,13 @@ let isCodeGenOnly = 1 in {
                   PPC970_DGroup_First, PPC970_Unit_FXU;
 }
 
+// Classic Mac OS: rD = rS with the bits of the AltiVec registers that the
+// function uses. PPCMacVRSAVE.cpp makes it, and replaces it by oris and ori
+// when the registers are known.
+let hasSideEffects = 0, Size = 8 in
+def UPDATE_VRSAVE : PPCEmitTimePseudo<(outs gprc:$rD), (ins gprc:$rS),
+                                      "#UPDATE_VRSAVE", []>;
+
 // Aliases for mtvrsave/mfvrsave to mfspr/mtspr.
 def : InstAlias<"mtvrsave $rS", (MTVRSAVE gprc:$rS)>;
 def : InstAlias<"mfvrsave $rS", (MFVRSAVE gprc:$rS)>;

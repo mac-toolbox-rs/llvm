@@ -1480,7 +1480,8 @@ static Error getGlobalSymtabLocAndSize(const MemoryBufferRef &Data,
   uint64_t BufferSize = Data.getBufferSize();
   uint64_t GlobalSymtabContentOffset =
       GlobalSymtabOffset + sizeof(BigArMemHdrType);
-  if (GlobalSymtabContentOffset > BufferSize)
+  if (GlobalSymtabOffset > BufferSize ||
+      BufferSize - GlobalSymtabOffset < sizeof(BigArMemHdrType))
     return malformedError(
         Twine(BitMessage) + " global symbol table header at offset 0x" +
         Twine::utohexstr(GlobalSymtabOffset) + " and size 0x" +
@@ -1495,11 +1496,19 @@ static Error getGlobalSymtabLocAndSize(const MemoryBufferRef &Data,
     return malformedError(Twine(BitMessage) + " global symbol table size \"" +
                           RawOffset + "\" is not a number");
 
-  if (GlobalSymtabContentOffset + Size > BufferSize)
+  if (Size > BufferSize - GlobalSymtabContentOffset)
     return malformedError(
         Twine(BitMessage) + " global symbol table content at offset 0x" +
         Twine::utohexstr(GlobalSymtabContentOffset) + " and size 0x" +
         Twine::utohexstr(Size) + " goes past the end of file");
+
+  // The table starts with the number of symbols, and has 8 bytes for each.
+  if (Size < 8 || read64be(GlobalSymtabLoc + sizeof(BigArMemHdrType)) >
+                      (Size - 8) / 8)
+    return malformedError(Twine(BitMessage) +
+                          " global symbol table has a number of symbols that "
+                          "its size of 0x" +
+                          Twine::utohexstr(Size) + " does not allow");
 
   return Error::success();
 }
@@ -1547,16 +1556,20 @@ BigArchive::BigArchive(MemoryBufferRef Source, Error &Err)
   }
 
   StringRef RawOffset = getFieldRawString(ArFixLenHdr->FirstChildOffset);
-  if (RawOffset.getAsInteger(10, FirstChildOffset))
+  if (RawOffset.getAsInteger(10, FirstChildOffset)) {
     // TODO: Out-of-line.
     Err = malformedError("malformed AIX big archive: first member offset \"" +
                          RawOffset + "\" is not a number");
+    return;
+  }
 
   RawOffset = getFieldRawString(ArFixLenHdr->LastChildOffset);
-  if (RawOffset.getAsInteger(10, LastChildOffset))
+  if (RawOffset.getAsInteger(10, LastChildOffset)) {
     // TODO: Out-of-line.
     Err = malformedError("malformed AIX big archive: last member offset \"" +
                          RawOffset + "\" is not a number");
+    return;
+  }
 
   uint64_t GlobSymtab32Offset = 0;
   RawOffset = getFieldRawString(ArFixLenHdr->GlobSymOffset);

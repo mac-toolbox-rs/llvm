@@ -334,7 +334,13 @@ static bool Execute(ProcessInfo &PI, StringRef Program,
 namespace llvm {
 namespace sys {
 
-#if defined(_AIX)
+#if defined(LLVM_CLASSIC_MACOS)
+// There is one process: ExecuteNoWait never starts one.
+static pid_t wait4(pid_t, int *, int, struct rusage *) {
+  errno = ECHILD;
+  return -1;
+}
+#elif defined(_AIX)
 static pid_t(wait4)(pid_t pid, int *status, int options, struct rusage *usage);
 #elif !defined(__Fuchsia__)
 using ::wait4;

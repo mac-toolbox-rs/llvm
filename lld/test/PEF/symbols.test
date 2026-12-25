@@ -1,0 +1,76 @@
+; Which definition a name gets, and when an undefined one is an error.
+; RUN: rm -rf %t && split-file %s %t && cd %t
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections -data-sections weak.ll -o weak.o
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections -data-sections strong.ll -o strong.o
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections -data-sections big.ll -o big.o
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections -data-sections aligned.ll -o aligned.o
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections -data-sections weakdef.ll -o weakdef.o
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections -data-sections data.ll -o data.o
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj -function-sections -data-sections call.ll -o call.o
+
+;; The strong reference to opt is in a function that is removed: the weak one
+;; that stays is 0.
+; RUN: pef-ld -o a.bin weak.o strong.o
+; RUN: not pef-ld -o a.bin weak.o strong.o --no-gc-sections 2>&1 | FileCheck %s --check-prefix=STRONG
+; STRONG: error: undefined symbol: .opt
+; STRONG-NEXT: >>> referenced by strong.o
+
+;; Of two common symbols the larger size and the stricter alignment count.
+; RUN: pef-ld -o a.bin big.o aligned.o --map a.map && FileCheck %s --check-prefix=COMMON < a.map
+; RUN: pef-ld -o a.bin aligned.o big.o --map b.map && FileCheck %s --check-prefix=COMMON < b.map
+; COMMON: bss {{[0-9a-f]+}}0 00000040 shared
+
+;; A common symbol is stronger than a weak definition.
+; RUN: pef-ld -o a.bin big.o weakdef.o --map c.map && FileCheck %s --check-prefix=WEAKDEF < c.map
+; RUN: pef-ld -o a.bin weakdef.o big.o --map d.map && FileCheck %s --check-prefix=WEAKDEF < d.map
+; WEAKDEF-NOT: data {{.*}} shared
+; WEAKDEF: bss {{[0-9a-f]+}} 00000040 shared
+
+;; SysBeep is data here. Calling it is a mistake, not a call to the library.
+; RUN: not pef-ld -o a.bin call.o data.o --imports %S/Inputs/imports.json 2>&1 | FileCheck %s --check-prefix=DATA
+; DATA: error: call.o: .SysBeep has no code entry point
+
+;--- weak.ll
+target triple = "powerpc-apple-macos9"
+declare extern_weak void @opt()
+define i32 @main() {
+  %t = icmp eq ptr @opt, null
+  br i1 %t, label %no, label %yes
+yes:
+  call void @opt()
+  br label %no
+no:
+  ret i32 0
+}
+;--- strong.ll
+target triple = "powerpc-apple-macos9"
+declare void @opt()
+define void @unused() {
+  call void @opt()
+  ret void
+}
+;--- big.ll
+target triple = "powerpc-apple-macos9"
+@odd = common global [3 x i8] zeroinitializer, align 1
+@shared = common global [64 x i8] zeroinitializer, align 4
+define i32 @main() {
+  store volatile i8 1, ptr @odd
+  store volatile i8 1, ptr @shared
+  ret i32 0
+}
+;--- aligned.ll
+target triple = "powerpc-apple-macos9"
+@shared = common global [16 x i8] zeroinitializer, align 16
+;--- weakdef.ll
+target triple = "powerpc-apple-macos9"
+@shared = weak global i32 7
+;--- data.ll
+target triple = "powerpc-apple-macos9"
+@SysBeep = global i32 1
+;--- call.ll
+target triple = "powerpc-apple-macos9"
+declare i32 @SysBeep(i32)
+define i32 @main() {
+  %r = call i32 @SysBeep(i32 1)
+  ret i32 %r
+}

@@ -1,0 +1,74 @@
+; RUN: rm -rf %t && split-file %s %t && cd %t
+; RUN: llc -mtriple=m68k-apple-macos -filetype=obj a.ll -o a.o
+
+; RUN: code-ld --help | FileCheck %s --check-prefix=HELP
+; HELP: USAGE: code-ld [options] file...
+; HELP: --code-resource <type>,<id>
+; RUN: not code-ld -o no.bin a.o --backgroud-only 2>&1 | FileCheck %s --check-prefix=UNKNOWN
+; UNKNOWN: error: unknown argument '--backgroud-only', did you mean '--background-only'
+
+;; "code" alone does not make lld this linker, but the whole name does.
+; RUN: %python -c "import os, shutil; [os.symlink(shutil.which('lld'), n) for n in ('m68k-code-ld', 'code-ld-24', 'Code-LD', 'code-gnu')]"
+; RUN: ./m68k-code-ld --version | FileCheck %s --check-prefix=VERSION
+; RUN: ./code-ld-24 --version | FileCheck %s --check-prefix=VERSION
+; RUN: ./Code-LD --version | FileCheck %s --check-prefix=VERSION
+; RUN: ./code-gnu --version | FileCheck %s --check-prefix=GNU
+; RUN: lld -flavor maccode --version | FileCheck %s --check-prefix=VERSION
+; VERSION: (classic Mac OS 68k linker)
+; GNU: compatible with GNU linkers
+
+;; The name, the type and creator, and the type of a code resource are in Mac
+;; OS Roman.
+; RUN: code-ld -o n.bin a.o --name Café --creator=AB™D --type Tést --code-resource=é,-5
+; RUN: od -A d -t x1 n.bin | FileCheck %s --check-prefix=NAME
+; NAME: 0000000 00 04 43 61 66 8e 00
+; NAME: 0000064 00 54 8e 73 74 41 42 aa 44
+; NAME: 8e 20 20 20
+; NAME: ff fb ff ff
+; RUN: not code-ld -o no.bin a.o --code-resource=INIT 2>&1 | FileCheck %s --check-prefix=RES
+; RES: error: --code-resource needs TYPE,ID
+; RUN: not code-ld -o no.bin a.o --code-resource=INIT,40000 2>&1 | FileCheck %s --check-prefix=ID
+; ID: error: --code-resource: the ID must be from -32768 to 32767
+; RUN: not code-ld -o no.bin a.o "" 2>&1 | FileCheck %s --check-prefix=EMPTY
+; EMPTY: error: an argument is empty: an input needs a name
+; RUN: code-ld -o y.bin -- a.o 2>&1 | count 0
+
+; RUN: not code-ld -o no.bin a.o --map none/map 2>&1 | FileCheck %s --check-prefix=MAP
+; MAP: error: cannot open none/map
+; RUN: not code-ld -o no.bin a.o --code no.bin 2>&1 | FileCheck %s --check-prefix=SAME
+; SAME: error: -o and --code write the same file: no.bin
+; RUN: not ls no.bin
+
+;; A library for another machine is named, not only the symbol that is missing.
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj f.ll -o f.o
+; RUN: llvm-ar rcs --format=gnu libf.a f.o
+; RUN: llc -mtriple=m68k-apple-macos -filetype=obj call.ll -o call.o
+; RUN: not code-ld -o no.bin call.o -L. -lf 2>&1 | FileCheck %s --check-prefix=FOREIGN
+; FOREIGN: warning: {{.*}}libf.a(f.o): not a 32-bit big-endian ELF file; it and other such members are not linked
+; FOREIGN: error: undefined symbol: f
+
+; RUN: %python -c "open('macho.o', 'wb').write(bytes.fromhex('cffaedfe0c000001000000000100000000000000000000000000000000000000'))"
+; RUN: llvm-ar rcS --format=gnu libm.a macho.o
+; RUN: not code-ld -o no.bin call.o -L. -lm 2>&1 | FileCheck %s --check-prefix=MACHO
+; MACHO: warning: {{.*}}libm.a(macho.o): not a 32-bit big-endian ELF file
+
+;--- a.ll
+define void @__start() {
+  ret void
+}
+define i32 @main() {
+  ret i32 0
+}
+;--- f.ll
+define void @f() {
+  ret void
+}
+;--- call.ll
+declare void @f()
+define void @__start() {
+  call void @f()
+  ret void
+}
+define i32 @main() {
+  ret i32 0
+}

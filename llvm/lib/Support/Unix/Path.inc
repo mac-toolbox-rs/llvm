@@ -333,6 +333,11 @@ std::string getMainExecutable(const char *argv0, void *MainAddr) {
       return std::string(real_path);
     break; // Found entry, but realpath failed.
   }
+#elif defined(LLVM_CLASSIC_MACOS)
+  char exe_path[PATH_MAX];
+  if (argv0 && realpath(argv0, exe_path))
+    return exe_path;
+  return argv0 ? argv0 : "";
 #elif defined(HAVE_DLOPEN)
   // Use dladdr to get executable path if available.
   Dl_info DLInfo;
@@ -600,6 +605,8 @@ static bool is_local_impl(struct STATVFS &Vfs) {
 
   // vmount entry not found; "remote" is the conservative answer.
   return false;
+#elif defined(LLVM_CLASSIC_MACOS)
+  return true;
 #elif defined(__MVS__)
   // The file system can have an arbitrary structure on z/OS; must go with the
   // conservative answer.

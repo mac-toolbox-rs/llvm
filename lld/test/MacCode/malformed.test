@@ -1,0 +1,52 @@
+# Objects that no compiler makes: errors, not crashes or a damaged program.
+# RUN: rm -rf %t && split-file %s %t && cd %t
+
+## A relocation that runs past the end of its section would change the next one.
+# RUN: yaml2obj end.yaml -o end.o
+# RUN: not code-ld --code a.code end.o 2>&1 | FileCheck %s --check-prefix=END
+# END: error: end.o: .text.__start+0x2: relocation outside the section's contents
+
+## The section of a symbol can have a number of more than 16 bits. The symbol
+## is in the section 65300, whose number st_shndx cannot hold.
+# RUN: %python many.py > many.s
+# RUN: llvm-mc -triple=m68k-apple-macos -filetype=obj many.s -o many.o
+# RUN: llvm-readelf -h many.o | FileCheck %s --check-prefix=SHNUM
+# RUN: code-ld --code many.code --map many.map many.o
+# RUN: od -A d -t x1 many.code | FileCheck %s --check-prefix=MANY
+# SHNUM: Number of section headers: 0 (
+## The pointer in __start has the address of last, where 5a5a5a5a is.
+# MANY: 0000000 00 00 00 01 41 f9 00 00 00 08 4e 75 5a 5a 5a 5a
+
+#--- end.yaml
+--- !ELF
+FileHeader:
+  Class:   ELFCLASS32
+  Data:    ELFDATA2MSB
+  Type:    ET_REL
+  Machine: EM_68K
+Sections:
+  - Name:    .text.__start
+    Type:    SHT_PROGBITS
+    Flags:   [ SHF_ALLOC, SHF_EXECINSTR ]
+    Content: '4e754e75'
+  - Name:    .rela.text.__start
+    Type:    SHT_RELA
+    Info:    .text.__start
+    Relocations:
+      - Offset: 2
+        Symbol: main
+        Type:   R_68K_32
+Symbols:
+  - Name:    __start
+    Section: .text.__start
+    Binding: STB_GLOBAL
+  - Name:    main
+    Section: .text.__start
+    Binding: STB_GLOBAL
+#--- many.py
+print('\t.section .text.__start,"ax",@progbits')
+print("\t.globl __start, main, last")
+print("__start:\n\t.short 0x41f9\n\t.long last\nmain:\n\trts")
+for i in range(65300):
+    print(f'\t.section .rodata.s{i},"a",@progbits\n\t.byte 1')
+print('\t.section .text.last,"ax",@progbits\nlast:\n\t.long 0x5a5a5a5a')

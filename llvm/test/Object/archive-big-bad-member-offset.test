@@ -1,0 +1,13 @@
+## A big archive whose first or last member offset is not a number is an error.
+# RUN: %python -c "print('<bigaf>\n' + '%%-20s' * 6 %% (0, 0, 0, 'x', 200, 0), end='')" > %t.first.a
+# RUN: not llvm-ar t %t.first.a 2>&1 | FileCheck %s --check-prefix=FIRST
+# FIRST: malformed AIX big archive: first member offset "x" is not a number
+
+# RUN: %python -c "print('<bigaf>\n' + '%%-20s' * 6 %% (0, 0, 0, 128, 'y', 0), end='')" > %t.last.a
+# RUN: not llvm-ar t %t.last.a 2>&1 | FileCheck %s --check-prefix=LAST
+# LAST: malformed AIX big archive: last member offset "y" is not a number
+
+## A symbol table that has fewer entries than it says.
+# RUN: %python -c "h = '<bigaf>\n' + '%%-20s' * 6 %% (0, 128, 128, 0, 0, 0); m = '%%-20s' * 3 %% (8, 0, 0) + '%%-12s' * 4 %% (0, 0, 0, 0) + '%%-4s' %% 0 + '\x60\n'; open(r'%t.sym.a', 'wb').write((h + m).encode() + b'\0' * 7 + b'\x09')"
+# RUN: not llvm-ar t %t.sym.a 2>&1 | FileCheck %s --check-prefix=SYMS
+# SYMS: 32-bit global symbol table has a number of symbols that its size of 0x8 does not allow

@@ -1,0 +1,48 @@
+; A program that does not say how it uses its partition gets a warning when the
+; partition leaves it little heap, and an error only when its data does not fit.
+; RUN: rm -rf %t && split-file %s %t && cd %t
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj a.ll -o a.o
+; RUN: pef-ld -o a.bin a.o --size 32 2>&1 | FileCheck %s --check-prefix=WARN
+; RUN: not pef-ld -o a.bin a.o --size 32 --min-size 32 2>&1 | FileCheck %s --check-prefix=MIN
+; RUN: not pef-ld -o a.bin a.o --size 8 2>&1 | FileCheck %s --check-prefix=FIT
+; RUN: not pef-ld -o a.bin a.o --size 0 2>&1 | FileCheck %s --check-prefix=ZERO
+; RUN: pef-ld -o a.bin a.o --size 64 2>&1 | count 0
+
+; WARN: warning: a partition of 32 KiB cannot hold the program's data section ({{[0-9]+}} bytes), 32 KiB of heap: give --size of at least 42 KiB
+; MIN: error: a partition of 32 KiB cannot hold {{.*}}: give --size and --min-size of at least 42 KiB
+; FIT: error: a partition of 8 KiB cannot hold {{.*}}: give --size of at least 42 KiB
+; ZERO: error: --size 0: the partition must be at least 1 KiB
+
+;; The loader aligns the data section to 16 bytes and no more.
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj align.ll -o align.o
+; RUN: pef-ld -o a.bin align.o 2>&1 | FileCheck %s --check-prefix=ALIGN
+; ALIGN: warning: align.o: {{.*}}: needs an alignment of 64 bytes, but Mac OS aligns the data section to 16 only
+
+;; Two common symbols of 2 GiB do not wrap around to a small data section.
+; RUN: llc -mtriple=powerpc-apple-macos9 -filetype=obj huge.ll -o huge.o
+; RUN: not pef-ld -o a.bin huge.o --size 4194303 2>&1 | FileCheck %s --check-prefix=HUGE
+; HUGE: error: the data section is too large
+
+;--- a.ll
+target triple = "powerpc-apple-macos9"
+@big = global [10000 x i8] zeroinitializer
+define i32 @main() {
+  store volatile i8 1, ptr @big
+  ret i32 0
+}
+;--- align.ll
+target triple = "powerpc-apple-macos9"
+@x = global i32 1, align 64
+define i32 @main() {
+  store volatile i32 1, ptr @x
+  ret i32 0
+}
+;--- huge.ll
+target triple = "powerpc-apple-macos9"
+@a = common global [2147483640 x i8] zeroinitializer
+@b = common global [2147483640 x i8] zeroinitializer
+define i32 @main() {
+  store volatile i8 1, ptr @a
+  store volatile i8 1, ptr @b
+  ret i32 0
+}

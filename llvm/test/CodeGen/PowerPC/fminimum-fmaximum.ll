@@ -235,23 +235,7 @@ entry:
 define <4 x float> @v4f32_minimum(<4 x float> %a, <4 x float> %b) {
 ; NOVSX-LABEL: v4f32_minimum:
 ; NOVSX:       # %bb.0: # %entry
-; NOVSX-NEXT:    vcmpeqfp 0, 3, 3
-; NOVSX-NEXT:    vcmpeqfp 1, 2, 2
-; NOVSX-NEXT:    addis 3, 2, .LCPI4_0@toc@ha
-; NOVSX-NEXT:    addi 3, 3, .LCPI4_0@toc@l
-; NOVSX-NEXT:    vnot 0, 0
-; NOVSX-NEXT:    vnot 1, 1
-; NOVSX-NEXT:    vspltisb 4, -1
-; NOVSX-NEXT:    vcmpgtfp 5, 3, 2
-; NOVSX-NEXT:    vslw 4, 4, 4
-; NOVSX-NEXT:    vor 0, 1, 0
-; NOVSX-NEXT:    lvx 1, 0, 3
-; NOVSX-NEXT:    vcmpequw 4, 2, 4
-; NOVSX-NEXT:    vsel 5, 3, 2, 5
-; NOVSX-NEXT:    vsel 4, 3, 2, 4
-; NOVSX-NEXT:    vcmpeqfp 2, 2, 3
-; NOVSX-NEXT:    vsel 5, 5, 1, 0
-; NOVSX-NEXT:    vsel 2, 5, 4, 2
+; NOVSX-NEXT:    vminfp 2, 2, 3
 ; NOVSX-NEXT:    blr
 ;
 ; VSX-LABEL: v4f32_minimum:
@@ -288,22 +272,7 @@ entry:
 define <4 x float> @v4f32_maximum(<4 x float> %a, <4 x float> %b) {
 ; NOVSX-LABEL: v4f32_maximum:
 ; NOVSX:       # %bb.0: # %entry
-; NOVSX-NEXT:    vcmpeqfp 5, 3, 3
-; NOVSX-NEXT:    vcmpeqfp 0, 2, 2
-; NOVSX-NEXT:    addis 3, 2, .LCPI5_0@toc@ha
-; NOVSX-NEXT:    addi 3, 3, .LCPI5_0@toc@l
-; NOVSX-NEXT:    vnot 5, 5
-; NOVSX-NEXT:    vnot 0, 0
-; NOVSX-NEXT:    vcmpgtfp 4, 2, 3
-; NOVSX-NEXT:    vor 5, 0, 5
-; NOVSX-NEXT:    lvx 0, 0, 3
-; NOVSX-NEXT:    vsel 4, 3, 2, 4
-; NOVSX-NEXT:    vsel 4, 4, 0, 5
-; NOVSX-NEXT:    vxor 5, 5, 5
-; NOVSX-NEXT:    vcmpequw 5, 2, 5
-; NOVSX-NEXT:    vsel 5, 3, 2, 5
-; NOVSX-NEXT:    vcmpeqfp 2, 2, 3
-; NOVSX-NEXT:    vsel 2, 4, 5, 2
+; NOVSX-NEXT:    vmaxfp 2, 2, 3
 ; NOVSX-NEXT:    blr
 ;
 ; VSX-LABEL: v4f32_maximum:

@@ -1330,6 +1330,12 @@ Expected<XCOFFCsectAuxRef> XCOFFSymbolRef::getXCOFFCsectAuxRef() const {
                        Twine(SymbolIdx) + " contains no auxiliary entry");
   }
 
+  if (NumberOfAuxEntries >=
+      getObject()->getNumberOfSymbolTableEntries() - SymbolIdx)
+    return createError("the auxiliary entries of csect symbol \"" + *NameOrErr +
+                       "\" with index " + Twine(SymbolIdx) +
+                       " go past the end of the symbol table");
+
   if (!getObject()->is64Bit()) {
     // In XCOFF32, the csect auxilliary entry is always the last auxiliary
     // entry for the symbol.

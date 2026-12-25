@@ -101,8 +101,8 @@ void ObjFile::parse() {
       DebugSection d;
       d.subtype = sec.Flags & 0xffff0000;
       d.name = sec.getName();
-      d.data = ArrayRef<uint8_t>(base + sec.FileOffsetToRawData,
-                                 sec.SectionSize);
+      d.data =
+          ArrayRef<uint8_t>(base + sec.FileOffsetToRawData, sec.SectionSize);
       debugSections.push_back(std::move(d));
     }
   }
@@ -175,14 +175,19 @@ void ObjFile::parse() {
       csect->out = classify(styp, smc, symType, this, name);
       if (symType == XTY_SD && !(styp & STYP_BSS) && csect->size) {
         uint64_t start = (uint64_t)value - sec.VirtualAddress;
-        if (start + csect->size > sec.SectionSize ||
+        bool leftOut = textLeftOut && (styp & STYP_TEXT);
+        if (value < sec.VirtualAddress ||
+            start + csect->size > sec.SectionSize ||
             sec.FileOffsetToRawData + start + csect->size >
-                mb.getBufferSize()) {
+                (leftOut ? textLeftOut : mb.getBufferSize())) {
           error(toString(this) + ": csect " + name + " is out of bounds");
           return;
         }
-        csect->data = ArrayRef<uint8_t>(base + sec.FileOffsetToRawData + start,
-                                        csect->size);
+        if (leftOut)
+          csect->dataOffset = sec.FileOffsetToRawData + start;
+        else
+          csect->data = ArrayRef<uint8_t>(
+              base + sec.FileOffsetToRawData + start, csect->size);
       }
       csects.push_back(csect);
       bySection[secNum].push_back(csect);
@@ -209,6 +214,7 @@ void ObjFile::parse() {
     ref.sym = s;
     bool weak = sc == C_WEAKEXT;
     if (symType == XTY_ER) {
+      ref.weak = weak;
       if (!weak)
         s->referencedStrongly = true;
       if (s->kind == Symbol::Undefined && !s->file)
@@ -246,17 +252,27 @@ void ObjFile::parse() {
       bool oldCommon = s->csect && s->csect->symType == XTY_CM;
       bool newCommon = symType == XTY_CM;
       if (oldCommon && newCommon) {
+        // The largest one, with the strictest alignment of all.
+        uint8_t align = std::max(csect->alignLog2, s->csect->alignLog2);
         if (csect->size > s->csect->size) {
           s->csect->live = false;
           define();
         } else {
           csect->live = false;
         }
-      } else if (oldCommon && !newCommon) {
-        s->csect->live = false;
-        define();
+        s->csect->alignLog2 = align;
+      } else if (oldCommon) {
+        // A common symbol, even a weak one, is stronger than a weak
+        // definition, as in lld's ELF linker.
+        if (!weak) {
+          s->csect->live = false;
+          define();
+        }
       } else if (newCommon) {
-        csect->live = false;
+        if (s->weak)
+          define();
+        else
+          csect->live = false;
       } else if (s->weak && !weak) {
         define();
       } else if (!weak && !s->weak) {
@@ -303,6 +319,18 @@ void ObjFile::parse() {
       error(toString(this) + ": " + toString(relsOr.takeError()));
       return;
     }
+    // Count them first: a program can have millions, and vectors that grow
+    // would take half as much memory again.
+    std::vector<uint32_t> count(list.size());
+    for (const XCOFFRelocation32 &r : *relsOr) {
+      auto it = llvm::upper_bound(
+          list, (uint32_t)r.VirtualAddress,
+          [](uint32_t v, const InputCsect *c) { return v < c->oldAddr; });
+      if (it != list.begin())
+        ++count[it - list.begin() - 1];
+    }
+    for (size_t i = 0; i < list.size(); ++i)
+      list[i]->relocs.reserve(count[i]);
     for (const XCOFFRelocation32 &r : *relsOr) {
       uint32_t va = r.VirtualAddress;
       auto it =
@@ -315,7 +343,10 @@ void ObjFile::parse() {
         continue;
       }
       InputCsect *c = *(it - 1);
-      if (va >= c->oldAddr + c->size) {
+      // The whole field is in the csect. R_REF has none.
+      uint64_t end = (uint64_t)c->oldAddr + c->size;
+      uint32_t bytes = r.Type == R_REF ? 1 : ((r.Info & 0x3f) + 8) / 8;
+      if ((uint64_t)va + bytes > end) {
         error(toString(this) + ": relocation at 0x" + utohexstr(va) +
               " is outside csect " + c->name);
         continue;
