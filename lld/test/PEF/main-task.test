@@ -28,6 +28,23 @@
 # RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=MAIN
 # LOADS: may call the Toolbox: {{.*}}load.o{{.*}} uses dlopen
 
+## The main thread runs signal handlers, and cannot jump into the task.
+# RUN: llc -filetype=obj -function-sections jump.ll -o jump.o
+# RUN: llc -filetype=obj -function-sections handle.ll -o handle.o
+# RUN: llc -filetype=obj -function-sections nojump.ll -o nojump.o
+# RUN: llc -filetype=obj -function-sections sig.ll -o sig.o
+# RUN: rm libc.a && llvm-ar rc libc.a sig.o
+# RUN: pef-ld -o a.bin --pef a.pef jump.o handle.o --imports %S/Inputs/imports.json libc.a --verbose | FileCheck %s --check-prefix=JUMPS
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=MAIN
+# RUN: pef-ld -o a.bin --pef a.pef jump.o handle.o --imports %S/Inputs/imports.json libc.a --main-task
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
+# JUMPS: may jump out of a signal handler: the program uses longjmp and signal
+
+## One of the two alone is no reason.
+# RUN: pef-ld -o a.bin --pef a.pef nojump.o handle.o --imports %S/Inputs/imports.json libc.a --verbose | FileCheck %s --check-prefix=NOJUMP
+# RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
+# NOJUMP-NOT: may jump
+
 ## The options decide, and the last one counts.
 # RUN: pef-ld -o a.bin --pef a.pef beep.o --imports %S/Inputs/imports.json libother.a --no-main-task --main-task
 # RUN: od -A d -t x1 a.pef | FileCheck %s --check-prefix=TASK
@@ -87,4 +104,43 @@ define i32 @main() {
 target triple = "powerpc-apple-macos9"
 define ptr @dlopen(ptr %name, i32 %mode) {
   ret ptr null
+}
+
+#--- jump.ll
+target triple = "powerpc-apple-macos9"
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+declare void @handle()
+declare void @longjmp(ptr, i32)
+define i32 @main() {
+  call void @handle()
+  call void @longjmp(ptr null, i32 1)
+  %p = load volatile i32, ptr @__mac_stack_config
+  ret i32 %p
+}
+
+#--- nojump.ll
+target triple = "powerpc-apple-macos9"
+@__mac_stack_config = global [3 x i32] [i32 1398030667, i32 0, i32 0]
+declare void @handle()
+define i32 @main() {
+  call void @handle()
+  %p = load volatile i32, ptr @__mac_stack_config
+  ret i32 %p
+}
+
+#--- handle.ll
+target triple = "powerpc-apple-macos9"
+declare ptr @signal(i32, ptr)
+define void @handle() {
+  %h = call ptr @signal(i32 2, ptr null)
+  ret void
+}
+
+#--- sig.ll
+target triple = "powerpc-apple-macos9"
+define ptr @signal(i32 %s, ptr %h) {
+  ret ptr null
+}
+define void @longjmp(ptr %b, i32 %v) {
+  ret void
 }
