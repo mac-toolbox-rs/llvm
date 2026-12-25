@@ -814,8 +814,29 @@ bool LinkerDriver::addByIndex(StringRef path) {
   }
   sys::fs::file_t fd = *fdOr;
   llvm::scope_exit close([&] { (void)sys::fs::closeFile(fd); });
+
+  // The headers of small members are near each other: read them together.
+  std::vector<char> window;
+  uint64_t windowAt = 0;
+  auto read = [&](void *to, size_t size, uint64_t at) {
+    if (size > 8192)
+      return readAt(fd, to, size, at);
+    if (at < windowAt || at + size > windowAt + window.size()) {
+      if (at > fileSize || size > fileSize - at)
+        return false;
+      window.resize(std::min<uint64_t>(8192, fileSize - at));
+      windowAt = at;
+      if (!readAt(fd, window.data(), window.size(), at)) {
+        window.clear();
+        return false;
+      }
+    }
+    memcpy(to, window.data() + (at - windowAt), size);
+    return true;
+  };
+
   char magic[8];
-  if (fileSize < sizeof magic || !readAt(fd, magic, sizeof magic, 0) ||
+  if (fileSize < sizeof magic || !read(magic, sizeof magic, 0) ||
       StringRef(magic, sizeof magic) != "!<arch>\n")
     return false;
 
@@ -826,7 +847,7 @@ bool LinkerDriver::addByIndex(StringRef path) {
   for (uint64_t pos = 8; pos + 60 <= fileSize;) {
     char h[60];
     uint64_t size;
-    if (!readAt(fd, h, sizeof h, pos) || h[58] != '`' || h[59] != '\n' ||
+    if (!read(h, sizeof h, pos) || h[58] != '`' || h[59] != '\n' ||
         StringRef(h + 48, 10).rtrim().getAsInteger(10, size))
       return false;
     uint64_t header = pos, start = pos + 60;
@@ -836,7 +857,7 @@ bool LinkerDriver::addByIndex(StringRef path) {
     StringRef name = StringRef(h, 16).rtrim();
     if (name == "/") {
       index = WritableMemoryBuffer::getNewUninitMemBuffer(size);
-      if (!index || !readAt(fd, index->getBufferStart(), size, start))
+      if (!index || !read(index->getBufferStart(), size, start))
         return false;
       continue;
     }
@@ -844,7 +865,7 @@ bool LinkerDriver::addByIndex(StringRef path) {
       return false;
     if (name == "//") {
       longNames.resize(size);
-      if (!readAt(fd, longNames.data(), size, start))
+      if (!read(longNames.data(), size, start))
         return false;
       continue;
     }
@@ -859,7 +880,7 @@ bool LinkerDriver::addByIndex(StringRef path) {
     name.consume_back("/");
     char m[64];
     size_t have = std::min<uint64_t>(size, sizeof m);
-    if (!readAt(fd, m, have, start))
+    if (!read(m, have, start))
       return false;
     StringRef first(m, have);
     std::string label = (path + "(" + name + ")").str();
