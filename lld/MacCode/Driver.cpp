@@ -67,6 +67,7 @@
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringMap.h"
+#include "llvm/ADT/ScopeExit.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/BinaryFormat/ELF.h"
 #include "llvm/BinaryFormat/Magic.h"
@@ -256,6 +257,10 @@ struct Member {
   Obj *obj = nullptr;
   bool linked = false;
   bool library = false;
+  // Of an archive with an index: the member is read when it is linked.
+  StringRef file = {};
+  uint64_t start = 0, size = 0;
+  SmallVector<StringRef, 0> defines = {};
 };
 
 struct Ctx {
@@ -301,6 +306,35 @@ std::optional<MemoryBufferRef> readFile(StringRef path) {
   MemoryBufferRef ref = (*mbOrErr)->getMemBufferRef();
   ctx.buffers.push_back(std::move(*mbOrErr));
   return ref;
+}
+
+// Read a part of a file. False when it is not there.
+bool readAt(sys::fs::file_t fd, void *to, size_t size, uint64_t at) {
+  MutableArrayRef<char> buf(static_cast<char *>(to), size);
+  while (!buf.empty()) {
+    Expected<size_t> n = sys::fs::readNativeFileSlice(fd, buf, at);
+    if (!n) {
+      consumeError(n.takeError());
+      return false;
+    }
+    if (!*n)
+      return false;
+    buf = buf.drop_front(*n);
+    at += *n;
+  }
+  return true;
+}
+
+bool isForeign(file_magic magic) {
+  return magic == file_magic::bitcode || magic == file_magic::elf_relocatable ||
+         magic == file_magic::macho_object || magic == file_magic::coff_object ||
+         magic == file_magic::xcoff_object_32 ||
+         magic == file_magic::xcoff_object_64;
+}
+
+void warnForeign(const Twine &label) {
+  warn(label + ": not a 32-bit big-endian ELF file; it and other such "
+               "members are not linked");
 }
 
 bool isELF32BE(StringRef b) {
@@ -549,6 +583,7 @@ public:
 
 private:
   bool parseArgs(ArrayRef<const char *> args);
+  bool addByIndex(StringRef path);
   void addFile(StringRef path);
   void addLibrary(StringRef name);
   void addObject(Obj *o);
@@ -765,7 +800,112 @@ void LinkerDriver::addObject(Obj *o) {
   }
 }
 
+// Add the members of an archive by its index, and read only what the program
+// needs of it: a Mac that links has little memory. False when the archive has
+// no index in the GNU format, or is not as it should be: then it is read whole.
+bool LinkerDriver::addByIndex(StringRef path) {
+  uint64_t fileSize;
+  if (sys::fs::file_size(path, fileSize))
+    return false;
+  Expected<sys::fs::file_t> fdOr = sys::fs::openNativeFileForRead(path);
+  if (!fdOr) {
+    consumeError(fdOr.takeError());
+    return false;
+  }
+  sys::fs::file_t fd = *fdOr;
+  llvm::scope_exit close([&] { (void)sys::fs::closeFile(fd); });
+  char magic[8];
+  if (fileSize < sizeof magic || !readAt(fd, magic, sizeof magic, 0) ||
+      StringRef(magic, sizeof magic) != "!<arch>\n")
+    return false;
+
+  std::vector<Member> members;
+  DenseMap<uint32_t, size_t> memberAt; // by the place of its header
+  std::unique_ptr<WritableMemoryBuffer> index;
+  std::string longNames, foreignLabel;
+  for (uint64_t pos = 8; pos + 60 <= fileSize;) {
+    char h[60];
+    uint64_t size;
+    if (!readAt(fd, h, sizeof h, pos) || h[58] != '`' || h[59] != '\n' ||
+        StringRef(h + 48, 10).rtrim().getAsInteger(10, size))
+      return false;
+    uint64_t header = pos, start = pos + 60;
+    if (size > fileSize - start)
+      return false;
+    pos = start + alignTo(size, 2);
+    StringRef name = StringRef(h, 16).rtrim();
+    if (name == "/") {
+      index = WritableMemoryBuffer::getNewUninitMemBuffer(size);
+      if (!index || !readAt(fd, index->getBufferStart(), size, start))
+        return false;
+      continue;
+    }
+    if (!index)
+      return false;
+    if (name == "//") {
+      longNames.resize(size);
+      if (!readAt(fd, longNames.data(), size, start))
+        return false;
+      continue;
+    }
+    if (name.consume_front("/")) {
+      uint64_t at;
+      if (name.getAsInteger(10, at) || at >= longNames.size())
+        return false;
+      name = StringRef(longNames).substr(at).take_until([](char c) {
+        return c == '\n';
+      });
+    }
+    name.consume_back("/");
+    char m[64];
+    size_t have = std::min<uint64_t>(size, sizeof m);
+    if (!readAt(fd, m, have, start))
+      return false;
+    StringRef first(m, have);
+    std::string label = (path + "(" + name + ")").str();
+    if (isELF32BE(first)) {
+      memberAt[header] = members.size();
+      Member member;
+      member.label = std::move(label);
+      member.library = inLibrary;
+      member.file = saver().save(path);
+      member.start = start;
+      member.size = size;
+      members.push_back(std::move(member));
+    } else if (foreignLabel.empty() && isForeign(identify_magic(first))) {
+      foreignLabel = std::move(label);
+    }
+  }
+
+  // The index: how many symbols, the place of each one's member, the names.
+  if (!index)
+    return false;
+  StringRef d(index->getBufferStart(), index->getBufferSize());
+  uint64_t count = d.size() < 4 ? 0 : read32be(d.data());
+  if (d.size() < 4 || count > (d.size() - 4) / 4)
+    return false;
+  StringRef names = d.substr(4 + 4 * count);
+  for (uint64_t i = 0; i < count; ++i) {
+    size_t end = names.find('\0');
+    if (end == StringRef::npos)
+      return false;
+    auto it = memberAt.find(read32be(d.data() + 4 + 4 * i));
+    if (it != memberAt.end())
+      members[it->second].defines.push_back(names.take_front(end));
+    names = names.drop_front(end + 1);
+  }
+  if (!foreignLabel.empty())
+    warnForeign(foreignLabel);
+  for (Member &m : members)
+    if (!m.defines.empty())
+      pool.push_back(std::move(m));
+  ctx.buffers.push_back(std::move(index));
+  return true;
+}
+
 void LinkerDriver::addFile(StringRef path) {
+  if (addByIndex(path))
+    return;
   std::optional<MemoryBufferRef> mb = readFile(path);
   if (!mb)
     return;
@@ -794,15 +934,9 @@ void LinkerDriver::addFile(StringRef path) {
     file_magic magic = identify_magic(member->getBuffer());
     if (isELF32BE(member->getBuffer())) {
       pool.push_back({label, *member, nullptr, false, inLibrary});
-    } else if (magic == file_magic::bitcode ||
-               magic == file_magic::elf_relocatable ||
-               magic == file_magic::macho_object ||
-               magic == file_magic::coff_object ||
-               magic == file_magic::xcoff_object_32 ||
-               magic == file_magic::xcoff_object_64) {
+    } else if (isForeign(magic)) {
       if (!foreign)
-        warn(label + ": not a 32-bit big-endian ELF file; it and other such "
-                     "members are not linked");
+        warnForeign(label);
       foreign = true;
     }
   }
@@ -840,16 +974,32 @@ void LinkerDriver::selectMembers() {
     for (Member &m : pool) {
       if (m.linked)
         continue;
-      if (!m.obj && !(m.obj = readObject(m.label, m.mb)))
+      bool indexed = !m.file.empty();
+      if (!indexed && !m.obj && !(m.obj = readObject(m.label, m.mb)))
         return;
-      bool needed = llvm::any_of(m.obj->symbols, [&](const Sym &s) {
-        if (!s.global() || s.shndx == SHN_UNDEF)
-          return false;
-        CachedHashStringRef key(s.name);
+      auto isNeeded = [&](StringRef name) {
+        CachedHashStringRef key(name);
         return wanted.count(key) && !defined.count(key);
-      });
+      };
+      bool needed =
+          indexed ? llvm::any_of(m.defines, isNeeded)
+                  : llvm::any_of(m.obj->symbols, [&](const Sym &s) {
+                      return s.global() && s.shndx != SHN_UNDEF &&
+                             isNeeded(s.name);
+                    });
       if (!needed)
         continue;
+      if (indexed) {
+        auto mbOrErr = MemoryBuffer::getFileSlice(m.file, m.size, m.start);
+        if (std::error_code ec = mbOrErr.getError()) {
+          error("cannot read " + m.label + ": " + ec.message());
+          return;
+        }
+        m.mb = (*mbOrErr)->getMemBufferRef();
+        ctx.buffers.push_back(std::move(*mbOrErr));
+        if (!(m.obj = readObject(m.label, m.mb)))
+          return;
+      }
       if (ctx.arg.verbose)
         message("linking " + m.label);
       m.obj->library = m.library;
