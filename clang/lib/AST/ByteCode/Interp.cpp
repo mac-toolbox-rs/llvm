@@ -43,8 +43,9 @@ using namespace clang::interp;
 // to handle the way we use tailcalls.
 // MIPS and PPC can't tail-call external calls, which is a problem for
 // InterpNext.
-#if defined(_MSC_VER) || defined(__powerpc__) || !defined(MUSTTAIL) ||         \
-    defined(__i386__) || defined(__sparc__) || defined(__mips__) ||            \
+// The M68k backend crashes on them.
+#if defined(_MSC_VER) || defined(__powerpc__) || defined(__m68k__) ||          \
+    !defined(MUSTTAIL) || defined(__i386__) || defined(__sparc__) || defined(__mips__) ||            \
     defined(__ia64__)
 #undef MUSTTAIL
 #define MUSTTAIL
