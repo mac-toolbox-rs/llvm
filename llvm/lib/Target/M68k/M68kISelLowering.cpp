@@ -1529,6 +1529,15 @@ bool M68kTargetLowering::IsEligibleForTailCallOptimization(
                                   RetCC_M68k))
     return false;
 
+  // That says nothing about what the caller returns. A pointer is returned in
+  // %a0, but an integer, or a pointer that is part of a structure, in %d0. A
+  // caller that returns the callee's result as another type (the first element
+  // of a structure, say) has to move it.
+  Type *CallerRetTy = CallerF.getReturnType();
+  if (!CallerRetTy->isVoidTy() &&
+      CallerRetTy->isPointerTy() != RetTy->isPointerTy())
+    return false;
+
   // The callee has to preserve all registers the caller needs to preserve.
   const M68kRegisterInfo *TRI = Subtarget.getRegisterInfo();
   const uint32_t *CallerPreserved = TRI->getCallPreservedMask(MF, CallerCC);
