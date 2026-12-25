@@ -148,7 +148,7 @@ static void addFixup(SmallVectorImpl<MCFixup> &Fixups, uint32_t Offset,
 // (ascend (slice "$imm", 31, 16), (slice "$imm", 15, 0))
 // ```
 // For operands that call into encoder functions, we need to use the `swapWord`
-// function to assure the correct word ordering on LE host. Note that
+// function to assure the correct word ordering, on every host. Note that
 // M68kMCCodeEmitter does massage _byte_ ordering of the final encoded
 // instruction but it assumes everything aligns on word boundaries. So things
 // will go wrong if we don't take care of the _word_ ordering here.
