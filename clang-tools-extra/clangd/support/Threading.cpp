@@ -104,9 +104,13 @@ void AsyncTaskRunner::runAsync(const llvm::Twine &Name,
   };
 
   // Ensure our worker threads have big enough stacks to run clang.
-  llvm::thread Thread(
-      /*clang::DesiredStackSize*/ std::optional<unsigned>(8 << 20),
-      std::move(Task));
+#ifdef LLVM_CLASSIC_MACOS
+  // Every stack is a part of the program's partition there, taken at once.
+  constexpr unsigned StackSize = 2 << 20;
+#else
+  constexpr unsigned StackSize = 8 << 20; // clang::DesiredStackSize
+#endif
+  llvm::thread Thread(std::optional<unsigned>(StackSize), std::move(Task));
   Thread.detach();
 }
 
