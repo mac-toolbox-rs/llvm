@@ -82,20 +82,19 @@ enum class MemAddrModeKind : unsigned {
   Y      // ([bd,PC,Xn.W,SCALE],od)
 };
 
-// On a LE host:
 // MSB                   LSB    MSB                   LSB
 // | 0x12 0x34 | 0xAB 0xCD | -> | 0xAB 0xCD | 0x12 0x34 |
-// (On a BE host nothing changes)
+// The same on every host: the encoder and the decoder keep an instruction in
+// an APInt, the first word lowest, and only its words are read and written in
+// big endian.
 template <typename value_t> value_t swapWord(value_t Val) {
   const unsigned NumWords = sizeof(Val) / 2;
   if (NumWords <= 1)
     return Val;
-  Val = support::endian::byte_swap(Val, llvm::endianness::big);
   value_t NewVal = 0;
   for (unsigned i = 0U; i != NumWords; ++i) {
-    uint16_t Part = (Val >> (i * 16)) & 0xFFFF;
-    Part = support::endian::byte_swap(Part, llvm::endianness::big);
-    NewVal |= (Part << (i * 16));
+    value_t Part = (Val >> (i * 16)) & 0xFFFF;
+    NewVal |= Part << ((NumWords - 1 - i) * 16);
   }
   return NewVal;
 }

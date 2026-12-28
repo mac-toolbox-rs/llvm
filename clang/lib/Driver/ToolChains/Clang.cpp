@@ -6384,6 +6384,18 @@ void Clang::ConstructJob(Compilation &C, const JobAction &JA,
     }
   }
 
+  if (const Arg *A =
+          Args.getLastArg(options::OPT_malign_int, options::OPT_mno_align_int);
+      A && A->getOption().matches(options::OPT_malign_int)) {
+    if (Triple.getArch() == llvm::Triple::m68k && Triple.isOSMacOSClassic()) {
+      CmdArgs.push_back("-target-abi");
+      CmdArgs.push_back("align-int");
+    } else {
+      D.Diag(diag::err_drv_unsupported_opt_for_target)
+          << A->getSpelling() << Triple.str();
+    }
+  }
+
   if (Args.hasFlag(options::OPT_mrtd, options::OPT_mno_rtd, false)) {
     if (Triple.getArch() == llvm::Triple::m68k)
       CmdArgs.push_back("-fdefault-calling-conv=rtdcall");
