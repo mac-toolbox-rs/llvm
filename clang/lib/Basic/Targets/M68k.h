@@ -38,6 +38,7 @@ class LLVM_LIBRARY_VISIBILITY M68kTargetInfo : public TargetInfo {
   } CPU = CK_Unknown;
 
   const TargetOptions &TargetOpts;
+  std::string ABI;
 
 public:
   M68kTargetInfo(const llvm::Triple &Triple, const TargetOptions &);
@@ -55,6 +56,8 @@ public:
   std::string_view getClobbers() const override;
   BuiltinVaListKind getBuiltinVaListKind() const override;
   bool setCPU(StringRef Name) override;
+  StringRef getABI() const override { return ABI; }
+  bool setABI(const std::string &Name) override;
   void setMaxAtomicWidth() override;
   void fillValidCPUList(SmallVectorImpl<StringRef> &Values) const override;
   CallingConvCheckResult checkCallingConvention(CallingConv CC) const override;

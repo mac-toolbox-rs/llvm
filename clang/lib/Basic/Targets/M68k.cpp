@@ -77,6 +77,16 @@ M68kTargetInfo::M68kTargetInfo(const llvm::Triple &Triple,
   }
 }
 
+bool M68kTargetInfo::setABI(const std::string &Name) {
+  if (Name != "align-int" || !getTriple().isOSMacOSClassic())
+    return false;
+  ABI = Name;
+  IntAlign = LongAlign = PointerAlign = 32;
+  FloatAlign = DoubleAlign = LongDoubleAlign = LongLongAlign = 32;
+  resetDataLayout();
+  return true;
+}
+
 bool M68kTargetInfo::setCPU(StringRef Name) {
   CPU = llvm::StringSwitch<CPUKind>(Name)
             .Case("generic", CK_68000)

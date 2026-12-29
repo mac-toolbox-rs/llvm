@@ -1688,7 +1688,38 @@ SDValue M68kTargetLowering::LowerOperation(SDValue Op,
     return LowerATOMICFENCE(Op, DAG);
   case ISD::GlobalTLSAddress:
     return LowerGlobalTLSAddress(Op, DAG);
+  case ISD::FRAMEADDR:
+    return LowerFRAMEADDR(Op, DAG);
+  case ISD::RETURNADDR:
+    return LowerRETURNADDR(Op, DAG);
   }
+}
+
+// The frame pointer, or that of a caller: each frame begins with the
+// caller's, and the return address is above it.
+SDValue M68kTargetLowering::LowerFRAMEADDR(SDValue Op,
+                                           SelectionDAG &DAG) const {
+  MachineFunction &MF = DAG.getMachineFunction();
+  MF.getFrameInfo().setFrameAddressIsTaken(true);
+  EVT VT = Op.getValueType();
+  SDLoc DL(Op);
+  Register FP = Subtarget.getRegisterInfo()->getFrameRegister(MF);
+  SDValue Addr = DAG.getCopyFromReg(DAG.getEntryNode(), DL, FP, VT);
+  for (unsigned Depth = Op.getConstantOperandVal(0); Depth; --Depth)
+    Addr = DAG.getLoad(VT, DL, DAG.getEntryNode(), Addr, MachinePointerInfo());
+  return Addr;
+}
+
+SDValue M68kTargetLowering::LowerRETURNADDR(SDValue Op,
+                                            SelectionDAG &DAG) const {
+  DAG.getMachineFunction().getFrameInfo().setReturnAddressIsTaken(true);
+  EVT VT = Op.getValueType();
+  SDLoc DL(Op);
+  SDValue Frame = LowerFRAMEADDR(Op, DAG);
+  return DAG.getLoad(VT, DL, DAG.getEntryNode(),
+                     DAG.getNode(ISD::ADD, DL, VT, Frame,
+                                 DAG.getConstant(4, DL, VT)),
+                     MachinePointerInfo());
 }
 
 SDValue M68kTargetLowering::LowerExternalSymbolCall(SelectionDAG &DAG,

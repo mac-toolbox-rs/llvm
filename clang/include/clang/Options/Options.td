@@ -7686,6 +7686,9 @@ def m68040 : Flag<["-"], "m68040">, Group<m_m68k_Features_Group>;
 def m68060 : Flag<["-"], "m68060">, Group<m_m68k_Features_Group>;
 
 def m68881 : Flag<["-"], "m68881">, Group<m_m68k_Features_Group>;
+def malign_int : Flag<["-"], "malign-int">, Group<m_Group>,
+  HelpText<"Align everything of 4 bytes or more, and the stack, to 4 bytes (classic Mac OS on M68k only)">;
+def mno_align_int : Flag<["-"], "mno-align-int">, Group<m_Group>;
 
 foreach i = {0-6} in
   def ffixed_a#i : Flag<["-"], "ffixed-a"#i>, Group<m_m68k_Features_Group>,

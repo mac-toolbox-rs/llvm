@@ -1,0 +1,54 @@
+# RUN: rm -rf %t && split-file %s %t && cd %t
+# RUN: llc -mtriple=m68k-apple-macos -filetype=obj -function-sections main.ll -o main.o
+# RUN: llc -mtriple=m68k-apple-macos -filetype=obj -function-sections f.ll -o a-long-name-for-f.o
+# RUN: llc -mtriple=m68k-apple-macos -filetype=obj -function-sections g.ll -o g.o
+# RUN: llc -mtriple=m68k-apple-macos -filetype=obj -function-sections other.ll -o other.o
+
+## The linker goes by the index of an archive, and reads only the members that
+## the program needs. It reads an archive without one, or with BSD's, whole:
+## the program is the same.
+# RUN: llvm-ar --format=gnu rcs gnu.a notes.txt a-long-name-for-f.o other.o g.o
+# RUN: llvm-ar --format=bsd rcs bsd.a notes.txt a-long-name-for-f.o other.o g.o
+# RUN: llvm-ar --format=gnu rcS none.a notes.txt a-long-name-for-f.o other.o g.o
+# RUN: code-ld --verbose --name t -o gnu.bin main.o gnu.a | FileCheck %s
+# RUN: code-ld --name t -o bsd.bin main.o bsd.a
+# RUN: code-ld --name t -o none.bin main.o none.a
+# RUN: cmp gnu.bin bsd.bin
+# RUN: cmp gnu.bin none.bin
+
+# CHECK:     linking gnu.a(a-long-name-for-f.o)
+# CHECK-NOT: other.o
+# CHECK:     linking gnu.a(g.o)
+
+## An archive that is cut off is an error.
+# RUN: head -c 900 gnu.a > cut.a
+# RUN: not code-ld -o cut.bin main.o cut.a 2>&1 | FileCheck %s --check-prefix=CUT
+# CUT: error: cut.a
+
+#--- main.ll
+declare i32 @f(i32)
+define void @__start() {
+  %a = call i32 @main()
+  ret void
+}
+define i32 @main() {
+  %a = call i32 @f(i32 1)
+  ret i32 %a
+}
+#--- f.ll
+declare i32 @g(i32)
+define i32 @f(i32 %x) {
+  %a = call i32 @g(i32 %x)
+  ret i32 %a
+}
+#--- g.ll
+define i32 @g(i32 %x) {
+  %a = add i32 %x, 7
+  ret i32 %a
+}
+#--- other.ll
+define i32 @other() {
+  ret i32 1
+}
+#--- notes.txt
+Not an object.

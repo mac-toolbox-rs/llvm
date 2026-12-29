@@ -125,7 +125,7 @@ static std::string computeLoongArchDataLayout(const Triple &TT) {
 //
 // Ref. https://github.com/llvm/llvm-project/issues/199826
 
-static std::string computeM68kDataLayout(const Triple &TT) {
+static std::string computeM68kDataLayout(const Triple &TT, StringRef ABIName) {
   // FIXME how to wire it with the used object format?
   // FIXME no floats at the moment
   if (TT.isOSNetBSD()) {
@@ -138,6 +138,14 @@ static std::string computeM68kDataLayout(const Triple &TT) {
     // object and stack alignment is also 32 bits
     return "E-m:e-p:32:32:32-i8:8:8-i16:16:16-i32:32:32-n8:16:32-a:0:32-S32";
   }
+
+  // The ABI "align-int" (clang's -malign-int) is for programs whose data
+  // structures keep flags in the low bits of pointers, as LLVM's do:
+  // everything of 4 bytes or more, and the stack, is aligned to 4. The Mac's
+  // headers keep the 2-byte layout of the Toolbox's structures themselves.
+  if (TT.isOSMacOSClassic() && ABIName == "align-int")
+    return "E-m:e-p:32:32:32-i8:8:8-i16:16:16-i32:32:32-i64:32:32-f32:32:32-"
+           "f64:32:32-n8:16:32-a:0:32-S32";
 
   // Classic Mac OS, AmigaOS, Atari TOS and OS-9/68K (CD-i) align everything
   // of 2 bytes or more to 2, including 64-bit integers and doubles.
@@ -607,7 +615,7 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
   case Triple::loongarch64:
     return computeLoongArchDataLayout(*this);
   case Triple::m68k:
-    return computeM68kDataLayout(*this);
+    return computeM68kDataLayout(*this, ABIName);
   case Triple::mips:
   case Triple::mipsel:
   case Triple::mips64:
